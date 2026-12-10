@@ -57,4 +57,4 @@ Measurement scripts and raw results will live in `bench/`.
 ## Spend cap
 
 Chaos runs replay recorded LLM responses and cost $0. Any live demo
-spend is capped at $5/month and needs approval before it happens.
+spend is capped at $5 total this month and needs approval before it happens.
