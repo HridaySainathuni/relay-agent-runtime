@@ -1,16 +1,25 @@
-## What
+## Milestone
 
-## Tests
+<name, from SPEC.md>
 
-## Numbers
+## What's done / what's not
 
-Every number in this PR or the README must name the script in `bench/`
-that reproduces it and the raw result file it came from. Targets are
-labelled as targets, never as results.
+Done:
+Not done:
 
-## Review checklist
+## Tests added
 
-- [ ] Scope matches the linked issue, nothing extra
-- [ ] Tests cover the new behavior and run offline
-- [ ] No paid API or GPU spend beyond the cap in the issue
-- [ ] README claims match what is actually built
+- File paths:
+- How to run:
+
+## Bench results
+
+| Metric | Result |
+| --- | --- |
+|  |  |
+
+Reproduce with: <script in bench/>, raw results in <file>.
+
+## Open questions that need my decision
+
+-
