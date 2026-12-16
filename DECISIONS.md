@@ -18,3 +18,6 @@ A log of design decisions for Relay. Newest first.
 - Choice: tests and chaos benchmarks replay recorded LLM responses.
 - Why: deterministic, free, and fast. Live-model runs are for the
   demo only, capped at $5 total this month with approval before spending.
+
+## Implementation repo (Dec 16, 2026)
+Relay implementation code lives in relay-agent-runtime. go-job-queue stays the queue library Relay builds on, and relay/SPEC.md there remains the spec source of truth. Decided by Hriday, answering open question 1 in the design doc.
