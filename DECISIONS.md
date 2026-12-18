@@ -2,6 +2,28 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-18: Journal store shape (Milestone 2, slice 1)
+
+- Choice: the journal store is `internal/journal`, backed directly
+  by `go.etcd.io/bbolt` v1.4.0 (the version go-job-queue already
+  uses), with the four buckets from DESIGN.md: runs, journal,
+  steps, idempotency. Payloads are canonical JSON, canonicalized by
+  the store on append, capped at 256 KiB.
+- Deduplication: a repeated append of the same logical record
+  returns the stored record with `Deduplicated` set and writes
+  nothing. A conflicting second outcome is rejected; first writer
+  wins. A new intent under a fresh key is accepted only after a
+  `failed_no_effect` outcome, which is the effect-epoch increment
+  path from DESIGN.md.
+- Fencing: appends must carry the run's current fencing token.
+  Before any lease grant the token is 0. After a release, appends
+  are rejected until a new grant, so a zombie owner cannot write
+  in the gap.
+- Tradeoff accepted: lease expiry does not by itself fence the old
+  owner; only a takeover with a higher token does. That matches
+  DESIGN.md, where fencing protects the journal and the idempotency
+  key stops duplicate effects.
+
 ## 2026-12-09: Separate repo, built on go-job-queue
 
 - Choice: Relay lives in its own repo and reuses the go-job-queue

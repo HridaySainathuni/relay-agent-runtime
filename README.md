@@ -6,9 +6,15 @@ node dies mid-run.
 
 ## Status
 
-Design phase. The architecture and measurement plan are in
-[DESIGN.md](DESIGN.md). No runtime code yet; the numbers below are
-targets, not results.
+Milestone 2 in progress (step journal and single-node resume). The
+architecture and measurement plan are in [DESIGN.md](DESIGN.md). The
+BoltDB journal store is implemented in `internal/journal`: append
+intent/outcome records, read a run journal in seq order, restart
+survival, idempotency-key lookup, duplicate-append deduplication
+that returns the stored record, reconciliation states, and run
+leases with fencing tokens. Single-node only so far: no resume
+driver, SDK, gRPC, or Raft replication yet, and the numbers below
+are still targets, not results.
 
 ## Problem
 
