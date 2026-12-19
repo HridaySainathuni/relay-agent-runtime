@@ -12,9 +12,30 @@ BoltDB journal store is implemented in `internal/journal`: append
 intent/outcome records, read a run journal in seq order, restart
 survival, idempotency-key lookup, duplicate-append deduplication
 that returns the stored record, reconciliation states, and run
-leases with fencing tokens. Single-node only so far: no resume
-driver, SDK, gRPC, or Raft replication yet, and the numbers below
-are still targets, not results.
+leases with fencing tokens. The 20-step demo agent and its
+single-node resume driver are implemented in `internal/demo`: a
+research task with recorded LLM responses ending in a mock email
+send, journaled step by step so a crash resumes instead of
+restarting and the email effect happens exactly once. Single-node
+only so far: no SDK, gRPC, or Raft replication yet, and the numbers
+below are still targets, not results.
+
+## Demo
+
+Crash the demo agent mid-run and after its email send, then resume
+it. Both scenarios assert exactly one email effect. Recorded LLM
+responses keep spend at $0.
+
+```sh
+scripts/demo-crash-resume.sh
+```
+
+Or drive one process lifetime at a time:
+
+```sh
+go run ./cmd/relay-demo -crash-after-email-effect   # dies after the send
+go run ./cmd/relay-demo                             # resumes, reconciles, completes
+```
 
 ## Problem
 
