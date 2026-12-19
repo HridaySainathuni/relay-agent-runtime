@@ -1,0 +1,270 @@
+// Relay coordinator API, relay.v1.
+//
+// This is the SDK-to-coordinator contract from DESIGN.md
+// ("SDK to coordinator API"), moved verbatim into a real proto file.
+// Health is not part of this service: the coordinator registers the
+// standard grpc.health.v1.Health service alongside it.
+//
+// Generated Go code lives in internal/coordinator/relayv1 and is
+// produced by scripts/gen-proto.sh with pinned tool versions.
+// Do not edit the generated files by hand.
+
+syntax = "proto3";
+
+package relay.v1;
+
+option go_package = "github.com/HridaySainathuni/relay-agent-runtime/internal/coordinator/relayv1;relayv1";
+
+service RelayCoordinator {
+  // Create a run, or return the existing run for a repeated
+  // start idempotency key.
+  rpc StartRun(StartRunRequest) returns (StartRunResponse);
+
+  // Acquire or renew ownership of a run. Returns the fencing
+  // token the owner must present on every append.
+  rpc AcquireRunLease(AcquireRunLeaseRequest)
+      returns (AcquireRunLeaseResponse);
+  rpc RenewRunLease(RenewRunLeaseRequest)
+      returns (RenewRunLeaseResponse);
+  rpc ReleaseRunLease(ReleaseRunLeaseRequest)
+      returns (ReleaseRunLeaseResponse);
+
+  // Read the journal for replay, in seq order, paginated.
+  rpc GetJournal(GetJournalRequest) returns (GetJournalResponse);
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+
+  // Journal appends. Each returns the stored record and whether
+  // the append was deduplicated. Tool and LLM intent appends
+  // must commit before the SDK executes anything.
+  rpc AppendStepCompleted(AppendStepCompletedRequest)
+      returns (AppendResponse);
+  rpc AppendStepFailed(AppendStepFailedRequest)
+      returns (AppendResponse);
+  rpc AppendToolIntent(AppendToolIntentRequest)
+      returns (AppendResponse);
+  rpc AppendToolOutcome(AppendToolOutcomeRequest)
+      returns (AppendResponse);
+  rpc AppendLLMIntent(AppendLLMIntentRequest)
+      returns (AppendResponse);
+  rpc AppendLLMCompleted(AppendLLMCompletedRequest)
+      returns (AppendResponse);
+  rpc CompleteRun(CompleteRunRequest) returns (AppendResponse);
+  rpc FailRun(FailRunRequest) returns (AppendResponse);
+  rpc HaltRun(HaltRunRequest) returns (AppendResponse);
+}
+
+message Record {
+  int32 schema_version = 1;
+  string run_id = 2;
+  int64 seq = 3;
+  string step_id = 4;
+  string parent_step_id = 5;
+  RecordKind kind = 6;
+  int32 attempt = 7;
+  string name = 8;
+  string input_hash = 9;
+  string idempotency_key = 10;
+  int64 fencing_token = 11;
+  string trace_id = 12;
+  string span_id = 13;
+  int64 created_at_unix_ms = 14;
+  bytes payload_json = 15;
+}
+
+enum RecordKind {
+  RECORD_KIND_UNSPECIFIED = 0;
+  RUN_STARTED = 1;
+  STEP_COMPLETED = 2;
+  STEP_FAILED = 3;
+  TOOL_INTENT = 4;
+  TOOL_OUTCOME = 5;
+  LLM_INTENT = 6;
+  LLM_COMPLETED = 7;
+  RUN_COMPLETED = 8;
+  RUN_FAILED = 9;
+  RUN_HALTED = 10;
+}
+
+message StartRunRequest {
+  string run_id = 1;
+  string start_idempotency_key = 2;
+  string agent_name = 3;
+  string code_version = 4;
+  bytes input_json = 5;
+  string trace_id = 6;
+}
+
+message StartRunResponse {
+  string run_id = 1;
+  bool deduplicated = 2;
+  RunStatus status = 3;
+}
+
+enum RunStatus {
+  RUN_STATUS_UNSPECIFIED = 0;
+  RUNNING = 1;
+  COMPLETED = 2;
+  FAILED = 3;
+  HALTED = 4;
+}
+
+message AcquireRunLeaseRequest {
+  string run_id = 1;
+  string owner_id = 2;
+  int64 lease_duration_ms = 3;
+}
+
+message AcquireRunLeaseResponse {
+  int64 fencing_token = 1;
+  int64 lease_expires_at_unix_ms = 2;
+  int64 journal_length = 3;
+}
+
+message RenewRunLeaseRequest {
+  string run_id = 1;
+  string owner_id = 2;
+  int64 fencing_token = 3;
+  int64 lease_duration_ms = 4;
+}
+
+message RenewRunLeaseResponse {
+  int64 lease_expires_at_unix_ms = 1;
+}
+
+message ReleaseRunLeaseRequest {
+  string run_id = 1;
+  string owner_id = 2;
+  int64 fencing_token = 3;
+}
+
+message ReleaseRunLeaseResponse {}
+
+message GetJournalRequest {
+  string run_id = 1;
+  int64 after_seq = 2;   // exclusive lower bound, -1 for start
+  int32 page_size = 3;
+}
+
+message GetJournalResponse {
+  repeated Record records = 1;
+  int64 next_after_seq = 2;
+  bool has_more = 3;
+}
+
+message GetRunRequest {
+  string run_id = 1;
+}
+
+message GetRunResponse {
+  string run_id = 1;
+  RunStatus status = 2;
+  int64 journal_length = 3;
+  string lease_owner_id = 4;
+  int64 fencing_token = 5;
+}
+
+// Every append request carries these fields, plus its payload.
+// They are spelled out per RPC in the real proto file so each
+// request can evolve independently.
+message AppendHeader {
+  string run_id = 1;
+  string step_id = 2;
+  string parent_step_id = 3;
+  int32 attempt = 4;
+  string name = 5;
+  string input_hash = 6;
+  int64 fencing_token = 7;
+  string trace_id = 8;
+  string span_id = 9;
+}
+
+message AppendStepCompletedRequest {
+  AppendHeader header = 1;
+  bytes output_json = 2;
+}
+
+message AppendStepFailedRequest {
+  AppendHeader header = 1;
+  string error_type = 2;
+  string error_message = 3;
+  bool retryable = 4;
+}
+
+message AppendToolIntentRequest {
+  AppendHeader header = 1;
+  string tool_call_id = 2;
+  string tool_name = 3;
+  string idempotency_key = 4;
+  int32 effect_epoch = 5;
+  bytes arguments_json = 6;
+  ToolIdempotencyMode idempotency_mode = 7;
+}
+
+enum ToolIdempotencyMode {
+  TOOL_IDEMPOTENCY_MODE_UNSPECIFIED = 0;
+  LOOKUP_BY_KEY = 1;
+  IDEMPOTENT_EXECUTE = 2;
+  TRANSACTIONAL = 3;
+  NONE_HALT = 4;
+  NONE_AT_LEAST_ONCE = 5;
+  NONE_AT_MOST_ONCE = 6;
+}
+
+message AppendToolOutcomeRequest {
+  AppendHeader header = 1;
+  string tool_call_id = 2;
+  string idempotency_key = 3;
+  ToolOutcomeStatus status = 4;
+  bytes result_json = 5;
+  string error_type = 6;
+  string error_message = 7;
+  bool reconciled = 8;
+}
+
+enum ToolOutcomeStatus {
+  TOOL_OUTCOME_STATUS_UNSPECIFIED = 0;
+  SUCCEEDED = 1;
+  FAILED_NO_EFFECT = 2;
+}
+
+message AppendLLMIntentRequest {
+  AppendHeader header = 1;
+  string provider = 2;
+  string model = 3;
+  string request_hash = 4;
+  string idempotency_key = 5;
+  bytes request_json = 6;
+}
+
+message AppendLLMCompletedRequest {
+  AppendHeader header = 1;
+  string idempotency_key = 2;
+  bytes response_json = 3;
+  int64 prompt_tokens = 4;
+  int64 completion_tokens = 5;
+  string provider_request_id = 6;
+  int64 latency_ms = 7;
+}
+
+message CompleteRunRequest {
+  AppendHeader header = 1;
+  bytes output_json = 2;
+}
+
+message FailRunRequest {
+  AppendHeader header = 1;
+  string error_type = 2;
+  string error_message = 3;
+  string last_step_id = 4;
+}
+
+message HaltRunRequest {
+  AppendHeader header = 1;
+  string reason = 2;
+  string detail = 3;
+}
+
+message AppendResponse {
+  Record stored_record = 1;
+  bool deduplicated = 2;
+}
