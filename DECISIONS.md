@@ -2,6 +2,30 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-18: Demo agent shape (Milestone 2, demo slice)
+
+- Choice: the 20-step demo agent lives in `internal/demo` as a Go
+  program over `internal/journal`, not as Python SDK code. The SDK
+  is Milestone 3; this slice proves single-node resume and the
+  exactly-once protocol against the real journal first.
+- Recorded LLM: responses are an embedded JSON fixture keyed by
+  step name (`internal/demo/fixtures/recorded_llm.json`). The
+  request is still hashed and journaled in `LLM_INTENT`, so
+  divergence checks behave as they would live. Spend is $0; the
+  $5 cap is untouched and there is no live provider client.
+- Mock email: state is a JSON outbox file outside the journal,
+  keyed by idempotency key, with authoritative lookup. That is the
+  supported exactly-once case from DESIGN.md: a crash after the
+  send and before `TOOL_OUTCOME` reconciles by lookup instead of
+  resending.
+- Lease owner is constant across process lifetimes, so a resume
+  re-acquires immediately and fences the crashed incarnation with
+  a higher token instead of waiting out the lease.
+- Tradeoff accepted: step outputs chain through the previous
+  step's output only, and pure-step mock sources are labeled mock
+  in their text. The demo proves the protocol, not research
+  quality.
+
 ## 2026-12-18: Journal store shape (Milestone 2, slice 1)
 
 - Choice: the journal store is `internal/journal`, backed directly
