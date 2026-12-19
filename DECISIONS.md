@@ -2,6 +2,36 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-19: gRPC coordinator skeleton (proto, generated code, health)
+
+- Choice: the DESIGN.md API sketch moves verbatim into
+  `proto/relay/v1/coordinator.proto` (package `relay.v1`), and the
+  generated Go code is committed under
+  `internal/coordinator/relayv1`. Tooling is pinned in
+  `scripts/gen-proto.sh`: protoc 25.1, protoc-gen-go v1.36.1,
+  protoc-gen-go-grpc v1.5.1; runtime libraries are pinned in go.mod
+  (grpc v1.65.0, protobuf v1.36.1), the newest pair that builds on
+  Go 1.23. Regenerate with the script, never edit generated files.
+- Health is the standard `grpc.health.v1.Health` service registered
+  beside the coordinator, not a new RPC in the proto, so load
+  balancers and `grpc_health_probe` work without Relay-specific code.
+- Payload mapping: each append RPC builds the journal payload JSON
+  server-side (`output`, `arguments`, `result`, `response`, plus the
+  fields the journal reads back: tool outcome `status` and intent
+  `effect_epoch`), matching the shapes `internal/demo` already
+  journals. `header.input_hash` defaults to the hash of the intent
+  arguments (or `request_hash` for LLM intents) when the caller
+  leaves it empty, so divergence checks always have a hash to pin.
+- Error mapping follows DESIGN.md: divergence and stale fencing
+  token are `FAILED_PRECONDITION`, unknown run `NOT_FOUND`, payload
+  over the 256 KiB cap `RESOURCE_EXHAUSTED`, malformed record
+  `INVALID_ARGUMENT`. `UNAVAILABLE` with a leader hint arrives with
+  Raft; this skeleton writes to the local journal directly.
+- Lease and page defaults: zero `lease_duration_ms` means 30s, the
+  cap is 10 minutes; zero `page_size` means 100, clamped to 1000.
+- Tradeoff accepted: no auth, no TLS, single node. The coordinator
+  binds localhost by default and the README says not to expose it.
+
 ## 2026-12-18: Demo agent shape (Milestone 2, demo slice)
 
 - Choice: the 20-step demo agent lives in `internal/demo` as a Go
