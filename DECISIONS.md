@@ -2,6 +2,53 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-20: Python SDK shape (decorators, journal clients, recorded LLM)
+
+- Choice: the SDK is a src-layout package (`src/relay`, import name
+  `relay`, distribution `relay-agent-runtime`) with no core
+  dependencies. `@step` journals pure steps after execution and
+  replays recorded outputs on resume; `@tool(side_effect=True)`
+  journals intent before execution, injects the derived
+  idempotency key, and reconciles a pending intent by the declared
+  mode (lookup, idempotent execute, transactional, or an explicit
+  no-support policy; omitting the lookup callable is a decoration
+  error, never a silent downgrade). Step IDs are deterministic
+  ordinals with nesting (`run:0`, `run:0.1`); inputs are bound
+  argument dicts, hashed over canonical JSON that matches Go's
+  escaping so Python and coordinator hashes agree.
+- Journal interface: one method per `relay.v1` RPC.
+  `GrpcJournalClient` is the real network path to the coordinator,
+  with generated stubs committed in `src/relay/v1` and pinned
+  tooling in `scripts/gen-proto-python.sh` (grpcio-tools 1.65.1,
+  protobuf 5.27.2; runtime ranges in pyproject.toml). Transient
+  RPC failures retry the identical request; divergence and stale
+  fencing never retry. `LocalJournalClient` implements the same
+  semantics against a local JSON file (atomic replace, fsync,
+  advisory lock) for offline tests and embedded use. It is not a
+  network stub, does not replicate, and is not file-compatible
+  with the coordinator's BoltDB journal.
+- Recorded LLM: provider-neutral callable interface
+  (`client(request, *, idempotency_key)` returning a JSON dict).
+  Full request and response are journaled in v1, with an optional
+  redaction hook applied before hashing and storage; credentials
+  are never part of the request. A completed call replays with
+  zero provider calls; a pending intent re-sends under the same
+  key. No streaming in v1.
+- Failure semantics: only `DefinitiveToolFailure` journals
+  `failed_no_effect` and increments the effect epoch on the next
+  attempt. Any other tool exception is an unknown outcome: no
+  outcome record, run halted for reconciliation. `SimulatedCrash`
+  (a `BaseException`) models process death in tests: no terminal
+  record, no lease release. Lease heartbeat renews at one third
+  of the lease duration from a background thread; `owner_id`
+  defaults to the agent name and should be a stable worker
+  identity so a crashed incarnation can be fenced on resume.
+- Tradeoff accepted: sequential execution only (no async or
+  parallel branches), JSON values only, no provider SDK wrapper
+  yet. Milestone numbering is still open from the gRPC slice:
+  this SDK landed on `milestone-2-journal` while the README lists
+  the Python SDK as Milestone 3.
+
 ## 2026-12-19: gRPC coordinator skeleton (proto, generated code, health)
 
 - Choice: the DESIGN.md API sketch moves verbatim into

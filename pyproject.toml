@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "relay-agent-runtime"
+version = "0.1.0"
+description = "Python SDK for Relay, durable execution for LLM agents"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Hriday Sainathuni" }]
+dependencies = []
+
+[project.optional-dependencies]
+grpc = [
+  "grpcio>=1.65.1,<1.66",
+  "protobuf>=5.27.2,<6",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests/python"]
