@@ -1,0 +1,559 @@
+// Package coordinator is Relay's gRPC coordinator skeleton: the
+// relay.v1 RelayCoordinator service from DESIGN.md, wrapping the
+// single-node journal store in internal/journal.
+//
+// Scope of this slice: proto definitions in proto/relay/v1 with
+// committed generated code (scripts/gen-proto.sh, pinned tool
+// versions), a server implementing every RPC in the design sketch
+// against the journal store, and the standard grpc.health.v1 health
+// service. Append RPCs are safe to retry: deduplication in the
+// journal store returns the stored record, so an intent append whose
+// acknowledgement was lost can be retried identically and the SDK
+// still executes the tool exactly once under its idempotency key.
+//
+// Not in this slice: Raft replication (writes go to this node's
+// journal directly; there is no leader check or leader hint yet),
+// the Python SDK, auth, and TLS. Per DESIGN.md nothing here is safe
+// to expose on an untrusted network; bind to localhost or a private
+// network only.
+package coordinator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/HridaySainathuni/relay-agent-runtime/internal/coordinator/relayv1"
+	"github.com/HridaySainathuni/relay-agent-runtime/internal/journal"
+)
+
+// DefaultLeaseDuration applies when a lease request carries a zero
+// lease_duration_ms.
+const DefaultLeaseDuration = 30 * time.Second
+
+// MaxLeaseDuration caps lease_duration_ms. A lease is a liveness
+// claim, not a lock for the whole run; renew instead.
+const MaxLeaseDuration = 10 * time.Minute
+
+// Journal page bounds for GetJournal: page_size 0 means
+// DefaultJournalPageSize, and larger requests are clamped to
+// MaxJournalPageSize.
+const (
+	DefaultJournalPageSize = 100
+	MaxJournalPageSize     = 1000
+)
+
+// Server implements relayv1.RelayCoordinatorServer over a journal
+// store. It is safe for concurrent use; the store serializes writes.
+type Server struct {
+	relayv1.UnimplementedRelayCoordinatorServer
+	store  *journal.Store
+	health *health.Server
+}
+
+// New returns a coordinator server wrapping store.
+func New(store *journal.Store) *Server {
+	h := health.NewServer()
+	h.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	h.SetServingStatus(relayv1.RelayCoordinator_ServiceDesc.ServiceName,
+		grpc_health_v1.HealthCheckResponse_SERVING)
+	return &Server{store: store, health: h}
+}
+
+// Register registers the coordinator and the standard health service
+// on a gRPC server.
+func (s *Server) Register(gs *grpc.Server) {
+	relayv1.RegisterRelayCoordinatorServer(gs, s)
+	grpc_health_v1.RegisterHealthServer(gs, s.health)
+}
+
+// SetServing flips the health status, for shutdown draining.
+func (s *Server) SetServing(serving bool) {
+	st := grpc_health_v1.HealthCheckResponse_NOT_SERVING
+	if serving {
+		st = grpc_health_v1.HealthCheckResponse_SERVING
+	}
+	s.health.SetServingStatus("", st)
+	s.health.SetServingStatus(relayv1.RelayCoordinator_ServiceDesc.ServiceName, st)
+}
+
+// StartRun creates a run, or returns the existing run for a repeated
+// start idempotency key. The returned run_id is the stored run's ID,
+// which differs from the request's on a deduplicated retry that
+// carried a fresh ID.
+func (s *Server) StartRun(ctx context.Context, req *relayv1.StartRunRequest) (*relayv1.StartRunResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	res, err := s.store.StartRun(journal.StartRunRequest{
+		RunID:               req.GetRunId(),
+		StartIdempotencyKey: req.GetStartIdempotencyKey(),
+		AgentName:           req.GetAgentName(),
+		CodeVersion:         req.GetCodeVersion(),
+		Input:               json.RawMessage(req.GetInputJson()),
+		TraceID:             req.GetTraceId(),
+	})
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	state, err := s.store.GetRun(res.Record.RunID)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return &relayv1.StartRunResponse{
+		RunId:        res.Record.RunID,
+		Deduplicated: res.Deduplicated,
+		Status:       runStatus(state.Status),
+	}, nil
+}
+
+// AcquireRunLease grants run ownership and returns the fencing token
+// every append must carry, plus the journal length to replay from.
+func (s *Server) AcquireRunLease(ctx context.Context, req *relayv1.AcquireRunLeaseRequest) (*relayv1.AcquireRunLeaseResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	duration, err := leaseDuration(req.GetLeaseDurationMs())
+	if err != nil {
+		return nil, err
+	}
+	token, expiresAt, err := s.store.AcquireLease(req.GetRunId(), req.GetOwnerId(), duration)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	state, err := s.store.GetRun(req.GetRunId())
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return &relayv1.AcquireRunLeaseResponse{
+		FencingToken:         token,
+		LeaseExpiresAtUnixMs: expiresAt.UnixMilli(),
+		JournalLength:        state.JournalLength,
+	}, nil
+}
+
+// RenewRunLease extends the current owner's lease.
+func (s *Server) RenewRunLease(ctx context.Context, req *relayv1.RenewRunLeaseRequest) (*relayv1.RenewRunLeaseResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	duration, err := leaseDuration(req.GetLeaseDurationMs())
+	if err != nil {
+		return nil, err
+	}
+	expiresAt, err := s.store.RenewLease(req.GetRunId(), req.GetOwnerId(), req.GetFencingToken(), duration)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return &relayv1.RenewRunLeaseResponse{LeaseExpiresAtUnixMs: expiresAt.UnixMilli()}, nil
+}
+
+// ReleaseRunLease gives up run ownership. Appends are rejected until
+// a new lease is granted with a higher fencing token.
+func (s *Server) ReleaseRunLease(ctx context.Context, req *relayv1.ReleaseRunLeaseRequest) (*relayv1.ReleaseRunLeaseResponse, error) {
+	if req == nil {
+		return nil, status.Error(codes.InvalidArgument, "request is required")
+	}
+	if err := s.store.ReleaseLease(req.GetRunId(), req.GetOwnerId(), req.GetFencingToken()); err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return &relayv1.ReleaseRunLeaseResponse{}, nil
+}
+
+// GetJournal returns one page of a run's journal in seq order, for
+// replay. after_seq is an exclusive lower bound; -1 reads from the
+// start. next_after_seq is the after_seq for the following page.
+func (s *Server) GetJournal(ctx context.Context, req *relayv1.GetJournalRequest) (*relayv1.GetJournalResponse, error) {
+	if req == nil || req.GetRunId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "run_id is required")
+	}
+	if req.GetAfterSeq() < -1 {
+		return nil, status.Error(codes.InvalidArgument, "after_seq must be -1 or greater")
+	}
+	pageSize := int(req.GetPageSize())
+	if pageSize < 0 {
+		return nil, status.Error(codes.InvalidArgument, "page_size must not be negative")
+	}
+	if pageSize == 0 {
+		pageSize = DefaultJournalPageSize
+	}
+	if pageSize > MaxJournalPageSize {
+		pageSize = MaxJournalPageSize
+	}
+	records, hasMore, err := s.store.GetJournal(req.GetRunId(), req.GetAfterSeq(), pageSize)
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	resp := &relayv1.GetJournalResponse{
+		NextAfterSeq: req.GetAfterSeq(),
+		HasMore:      hasMore,
+	}
+	for _, rec := range records {
+		resp.Records = append(resp.Records, recordToProto(rec))
+		resp.NextAfterSeq = rec.Seq
+	}
+	return resp, nil
+}
+
+// GetRun returns a run's status, journal length, and lease holder.
+func (s *Server) GetRun(ctx context.Context, req *relayv1.GetRunRequest) (*relayv1.GetRunResponse, error) {
+	if req == nil || req.GetRunId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "run_id is required")
+	}
+	state, err := s.store.GetRun(req.GetRunId())
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return &relayv1.GetRunResponse{
+		RunId:         state.RunID,
+		Status:        runStatus(state.Status),
+		JournalLength: state.JournalLength,
+		LeaseOwnerId:  state.LeaseOwner,
+		FencingToken:  state.FencingToken,
+	}, nil
+}
+
+// AppendStepCompleted journals a pure step's output.
+func (s *Server) AppendStepCompleted(ctx context.Context, req *relayv1.AppendStepCompletedRequest) (*relayv1.AppendResponse, error) {
+	payload, err := marshalPayload(map[string]any{"output": rawOrNull(req.GetOutputJson())})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, req.GetHeader(), journal.KindStepCompleted, "", payload)
+}
+
+// AppendStepFailed journals a step failure for one attempt.
+func (s *Server) AppendStepFailed(ctx context.Context, req *relayv1.AppendStepFailedRequest) (*relayv1.AppendResponse, error) {
+	payload, err := marshalPayload(map[string]any{
+		"error_type":    req.GetErrorType(),
+		"error_message": req.GetErrorMessage(),
+		"retryable":     req.GetRetryable(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, req.GetHeader(), journal.KindStepFailed, "", payload)
+}
+
+// AppendToolIntent journals a tool intent. This must commit before
+// the SDK executes the tool; a deduplicated response means the
+// intent was already journaled and the stored record is returned.
+func (s *Server) AppendToolIntent(ctx context.Context, req *relayv1.AppendToolIntentRequest) (*relayv1.AppendResponse, error) {
+	if req.GetToolName() == "" {
+		return nil, status.Error(codes.InvalidArgument, "tool_name is required")
+	}
+	if req.GetEffectEpoch() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "effect_epoch must not be negative")
+	}
+	header, err := intentHeader(req.GetHeader(), req.GetArgumentsJson())
+	if err != nil {
+		return nil, err
+	}
+	payload, err := marshalPayload(map[string]any{
+		"tool_call_id":     req.GetToolCallId(),
+		"tool_name":        req.GetToolName(),
+		"effect_epoch":     req.GetEffectEpoch(),
+		"arguments":        rawOrNull(req.GetArgumentsJson()),
+		"idempotency_mode": req.GetIdempotencyMode().String(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, header, journal.KindToolIntent, req.GetIdempotencyKey(), payload)
+}
+
+// AppendToolOutcome journals a tool outcome against its intent.
+// Status must be SUCCEEDED or FAILED_NO_EFFECT; a timeout is an
+// unknown outcome and is never recorded here.
+func (s *Server) AppendToolOutcome(ctx context.Context, req *relayv1.AppendToolOutcomeRequest) (*relayv1.AppendResponse, error) {
+	var outcomeStatus string
+	switch req.GetStatus() {
+	case relayv1.ToolOutcomeStatus_SUCCEEDED:
+		outcomeStatus = journal.OutcomeSucceeded
+	case relayv1.ToolOutcomeStatus_FAILED_NO_EFFECT:
+		outcomeStatus = journal.OutcomeFailedNoEffect
+	default:
+		return nil, status.Error(codes.InvalidArgument,
+			"status must be SUCCEEDED or FAILED_NO_EFFECT")
+	}
+	payload, err := marshalPayload(map[string]any{
+		"status":        outcomeStatus,
+		"tool_call_id":  req.GetToolCallId(),
+		"result":        rawOrNull(req.GetResultJson()),
+		"error_type":    req.GetErrorType(),
+		"error_message": req.GetErrorMessage(),
+		"reconciled":    req.GetReconciled(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, req.GetHeader(), journal.KindToolOutcome, req.GetIdempotencyKey(), payload)
+}
+
+// AppendLLMIntent journals an LLM call intent before the provider
+// request is sent. The header input_hash defaults to request_hash.
+func (s *Server) AppendLLMIntent(ctx context.Context, req *relayv1.AppendLLMIntentRequest) (*relayv1.AppendResponse, error) {
+	header := req.GetHeader()
+	if header != nil && header.GetInputHash() == "" && req.GetRequestHash() != "" {
+		clone := proto.Clone(header).(*relayv1.AppendHeader)
+		clone.InputHash = req.GetRequestHash()
+		header = clone
+	}
+	header, err := intentHeader(header, req.GetRequestJson())
+	if err != nil {
+		return nil, err
+	}
+	payload, err := marshalPayload(map[string]any{
+		"provider":     req.GetProvider(),
+		"model":        req.GetModel(),
+		"request_hash": req.GetRequestHash(),
+		"request":      rawOrNull(req.GetRequestJson()),
+		"effect_epoch": 0,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, header, journal.KindLLMIntent, req.GetIdempotencyKey(), payload)
+}
+
+// AppendLLMCompleted journals the full LLM response before it
+// reaches agent code, pinning the run to one path.
+func (s *Server) AppendLLMCompleted(ctx context.Context, req *relayv1.AppendLLMCompletedRequest) (*relayv1.AppendResponse, error) {
+	if req.GetPromptTokens() < 0 || req.GetCompletionTokens() < 0 || req.GetLatencyMs() < 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			"token counts and latency_ms must not be negative")
+	}
+	payload, err := marshalPayload(map[string]any{
+		"response":            rawOrNull(req.GetResponseJson()),
+		"provider_request_id": req.GetProviderRequestId(),
+		"latency_ms":          req.GetLatencyMs(),
+		"usage": map[string]int64{
+			"prompt_tokens":     req.GetPromptTokens(),
+			"completion_tokens": req.GetCompletionTokens(),
+			"total_tokens":      req.GetPromptTokens() + req.GetCompletionTokens(),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, req.GetHeader(), journal.KindLLMCompleted, req.GetIdempotencyKey(), payload)
+}
+
+// CompleteRun journals RUN_COMPLETED, a terminal record.
+func (s *Server) CompleteRun(ctx context.Context, req *relayv1.CompleteRunRequest) (*relayv1.AppendResponse, error) {
+	payload, err := marshalPayload(map[string]any{"output": rawOrNull(req.GetOutputJson())})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, req.GetHeader(), journal.KindRunCompleted, "", payload)
+}
+
+// FailRun journals RUN_FAILED, a terminal record.
+func (s *Server) FailRun(ctx context.Context, req *relayv1.FailRunRequest) (*relayv1.AppendResponse, error) {
+	payload, err := marshalPayload(map[string]any{
+		"error_type":    req.GetErrorType(),
+		"error_message": req.GetErrorMessage(),
+		"last_step_id":  req.GetLastStepId(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, req.GetHeader(), journal.KindRunFailed, "", payload)
+}
+
+// HaltRun journals RUN_HALTED, a terminal record, for example when
+// an intent cannot be reconciled and an operator must decide.
+func (s *Server) HaltRun(ctx context.Context, req *relayv1.HaltRunRequest) (*relayv1.AppendResponse, error) {
+	payload, err := marshalPayload(map[string]any{
+		"reason": req.GetReason(),
+		"detail": req.GetDetail(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.append(ctx, req.GetHeader(), journal.KindRunHalted, "", payload)
+}
+
+// append is the shared path for every journal append RPC.
+func (s *Server) append(ctx context.Context, header *relayv1.AppendHeader, kind journal.Kind, idempotencyKey string, payload json.RawMessage) (*relayv1.AppendResponse, error) {
+	if header == nil || header.GetRunId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "header.run_id is required")
+	}
+	if header.GetAttempt() < 0 {
+		return nil, status.Error(codes.InvalidArgument, "header.attempt must not be negative")
+	}
+	res, err := s.store.Append(journal.Record{
+		RunID:          header.GetRunId(),
+		StepID:         header.GetStepId(),
+		ParentStepID:   header.GetParentStepId(),
+		Kind:           kind,
+		Attempt:        int(header.GetAttempt()),
+		Name:           header.GetName(),
+		InputHash:      header.GetInputHash(),
+		IdempotencyKey: idempotencyKey,
+		FencingToken:   header.GetFencingToken(),
+		TraceID:        header.GetTraceId(),
+		SpanID:         header.GetSpanId(),
+		Payload:        payload,
+	})
+	if err != nil {
+		return nil, mapError(ctx, err)
+	}
+	return &relayv1.AppendResponse{
+		StoredRecord: recordToProto(res.Record),
+		Deduplicated: res.Deduplicated,
+	}, nil
+}
+
+// intentHeader fills header.input_hash from the intent arguments
+// when the caller left it empty, so the journal's divergence check
+// always has a hash to pin. A caller-supplied hash is kept as-is.
+func intentHeader(header *relayv1.AppendHeader, arguments []byte) (*relayv1.AppendHeader, error) {
+	if header == nil || header.GetInputHash() != "" {
+		return header, nil
+	}
+	if len(arguments) == 0 {
+		return nil, status.Error(codes.InvalidArgument,
+			"header.input_hash is required when no arguments are supplied")
+	}
+	hash, err := journal.HashInput(json.RawMessage(arguments))
+	if err != nil {
+		return nil, mapError(context.Background(), err)
+	}
+	clone := proto.Clone(header).(*relayv1.AppendHeader)
+	clone.InputHash = hash
+	return clone, nil
+}
+
+func leaseDuration(ms int64) (time.Duration, error) {
+	if ms < 0 {
+		return 0, status.Error(codes.InvalidArgument, "lease_duration_ms must not be negative")
+	}
+	if ms == 0 {
+		return DefaultLeaseDuration, nil
+	}
+	d := time.Duration(ms) * time.Millisecond
+	if d > MaxLeaseDuration {
+		return 0, status.Errorf(codes.InvalidArgument,
+			"lease_duration_ms exceeds maximum %d", MaxLeaseDuration.Milliseconds())
+	}
+	return d, nil
+}
+
+func rawOrNull(raw []byte) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage("null")
+	}
+	return json.RawMessage(raw)
+}
+
+func marshalPayload(v any) (json.RawMessage, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		// The only way here is invalid caller JSON inside a
+		// json.RawMessage field.
+		return nil, status.Errorf(codes.InvalidArgument, "payload is not valid JSON: %v", err)
+	}
+	return raw, nil
+}
+
+func recordToProto(rec journal.Record) *relayv1.Record {
+	return &relayv1.Record{
+		SchemaVersion:   int32(rec.SchemaVersion),
+		RunId:           rec.RunID,
+		Seq:             rec.Seq,
+		StepId:          rec.StepID,
+		ParentStepId:    rec.ParentStepID,
+		Kind:            recordKind(rec.Kind),
+		Attempt:         int32(rec.Attempt),
+		Name:            rec.Name,
+		InputHash:       rec.InputHash,
+		IdempotencyKey:  rec.IdempotencyKey,
+		FencingToken:    rec.FencingToken,
+		TraceId:         rec.TraceID,
+		SpanId:          rec.SpanID,
+		CreatedAtUnixMs: rec.CreatedAt.UnixMilli(),
+		PayloadJson:     []byte(rec.Payload),
+	}
+}
+
+func recordKind(kind journal.Kind) relayv1.RecordKind {
+	switch kind {
+	case journal.KindRunStarted:
+		return relayv1.RecordKind_RUN_STARTED
+	case journal.KindStepCompleted:
+		return relayv1.RecordKind_STEP_COMPLETED
+	case journal.KindStepFailed:
+		return relayv1.RecordKind_STEP_FAILED
+	case journal.KindToolIntent:
+		return relayv1.RecordKind_TOOL_INTENT
+	case journal.KindToolOutcome:
+		return relayv1.RecordKind_TOOL_OUTCOME
+	case journal.KindLLMIntent:
+		return relayv1.RecordKind_LLM_INTENT
+	case journal.KindLLMCompleted:
+		return relayv1.RecordKind_LLM_COMPLETED
+	case journal.KindRunCompleted:
+		return relayv1.RecordKind_RUN_COMPLETED
+	case journal.KindRunFailed:
+		return relayv1.RecordKind_RUN_FAILED
+	case journal.KindRunHalted:
+		return relayv1.RecordKind_RUN_HALTED
+	}
+	return relayv1.RecordKind_RECORD_KIND_UNSPECIFIED
+}
+
+func runStatus(s journal.RunStatus) relayv1.RunStatus {
+	switch s {
+	case journal.RunStatusRunning:
+		return relayv1.RunStatus_RUNNING
+	case journal.RunStatusCompleted:
+		return relayv1.RunStatus_COMPLETED
+	case journal.RunStatusFailed:
+		return relayv1.RunStatus_FAILED
+	case journal.RunStatusHalted:
+		return relayv1.RunStatus_HALTED
+	}
+	return relayv1.RunStatus_RUN_STATUS_UNSPECIFIED
+}
+
+// mapError maps journal errors to gRPC codes per DESIGN.md:
+// FAILED_PRECONDITION for divergence and stale fencing token,
+// NOT_FOUND for an unknown run, RESOURCE_EXHAUSTED for a payload
+// over the size cap, INVALID_ARGUMENT for a malformed record.
+// UNAVAILABLE (not leader, with a leader hint) arrives with Raft.
+func mapError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			return status.Error(codes.DeadlineExceeded, ctxErr.Error())
+		}
+		return status.Error(codes.Canceled, ctxErr.Error())
+	}
+	switch {
+	case errors.Is(err, journal.ErrRunNotFound):
+		return status.Error(codes.NotFound, err.Error())
+	case errors.Is(err, journal.ErrPayloadTooLarge):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, journal.ErrInvalidRecord):
+		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, journal.ErrDivergence),
+		errors.Is(err, journal.ErrStaleFencingToken),
+		errors.Is(err, journal.ErrRunTerminal),
+		errors.Is(err, journal.ErrRunExists),
+		errors.Is(err, journal.ErrNoIntent),
+		errors.Is(err, journal.ErrOutcomeConflict),
+		errors.Is(err, journal.ErrIdempotencyConflict),
+		errors.Is(err, journal.ErrLeaseHeld):
+		return status.Error(codes.FailedPrecondition, err.Error())
+	}
+	return status.Error(codes.Internal, fmt.Sprintf("coordinator: %v", err))
+}

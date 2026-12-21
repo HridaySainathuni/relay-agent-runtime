@@ -3,3 +3,7 @@ __pycache__/
 .venv/
 data/
 *.db
+build/
+dist/
+*.egg-info/
+.pytest_cache/

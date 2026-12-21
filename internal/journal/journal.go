@@ -1,0 +1,896 @@
+package journal
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"go.etcd.io/bbolt"
+)
+
+var (
+	bucketRuns        = []byte("runs")
+	bucketJournal     = []byte("journal")
+	bucketSteps       = []byte("steps")
+	bucketIdempotency = []byte("idempotency")
+)
+
+// Store is a BoltDB-backed journal store. One append is one BoltDB
+// transaction. A Store is safe for concurrent use; BoltDB serializes
+// writers, which is what makes per-run seq gapless and duplicate
+// appends deduplicate instead of racing.
+type Store struct {
+	db  *bbolt.DB
+	now func() time.Time
+}
+
+// Open opens or creates the journal store at path.
+func Open(path string) (*Store, error) {
+	return open(path, time.Now)
+}
+
+func open(path string, now func() time.Time) (*Store, error) {
+	db, err := bbolt.Open(path, 0o600, &bbolt.Options{Timeout: 5 * time.Second})
+	if err != nil {
+		return nil, fmt.Errorf("journal: open %s: %w", path, err)
+	}
+	err = db.Update(func(tx *bbolt.Tx) error {
+		for _, name := range [][]byte{bucketRuns, bucketJournal, bucketSteps, bucketIdempotency} {
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("journal: init buckets: %w", err)
+	}
+	return &Store{db: db, now: now}, nil
+}
+
+// Close closes the underlying BoltDB file. Reopening the same path
+// recovers the full journal, run state, and idempotency index.
+func (s *Store) Close() error {
+	return s.db.Close()
+}
+
+// runRecord is the stored form of RunState.
+type runRecord struct {
+	RunID               string    `json:"run_id"`
+	Status              RunStatus `json:"status"`
+	StartIdempotencyKey string    `json:"start_idempotency_key"`
+	AgentName           string    `json:"agent_name,omitempty"`
+	NextSeq             int64     `json:"next_seq"`
+	LeaseOwner          string    `json:"lease_owner,omitempty"`
+	FencingToken        int64     `json:"fencing_token,omitempty"`
+	LeaseExpiresAt      time.Time `json:"lease_expires_at,omitempty"`
+	CreatedAt           time.Time `json:"created_at"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+func (r *runRecord) state() RunState {
+	return RunState{
+		RunID:               r.RunID,
+		Status:              r.Status,
+		StartIdempotencyKey: r.StartIdempotencyKey,
+		AgentName:           r.AgentName,
+		JournalLength:       r.NextSeq,
+		LeaseOwner:          r.LeaseOwner,
+		FencingToken:        r.FencingToken,
+		LeaseExpiresAt:      r.LeaseExpiresAt,
+		CreatedAt:           r.CreatedAt,
+		UpdatedAt:           r.UpdatedAt,
+	}
+}
+
+// stepIndex is the stored form of the steps bucket: pointers (seqs)
+// into the journal for the latest intent, outcome, completion, and
+// failures of one step. A seq of -1 means absent.
+type stepIndex struct {
+	Name         string         `json:"name,omitempty"`
+	InputHash    string         `json:"input_hash,omitempty"`
+	IntentSeq    int64          `json:"intent_seq"`
+	OutcomeSeq   int64          `json:"outcome_seq"`
+	CompletedSeq int64          `json:"completed_seq"`
+	Failures     []failureIndex `json:"failures,omitempty"`
+	Attempts     int            `json:"attempts,omitempty"`
+}
+
+type failureIndex struct {
+	Attempt int   `json:"attempt"`
+	Seq     int64 `json:"seq"`
+}
+
+func newStepIndex() *stepIndex {
+	return &stepIndex{IntentSeq: -1, OutcomeSeq: -1, CompletedSeq: -1}
+}
+
+// idempotencyPointer is the stored form of the idempotency bucket:
+// the journal record that first used a key.
+type idempotencyPointer struct {
+	RunID string `json:"run_id"`
+	Seq   int64  `json:"seq"`
+}
+
+func journalKey(runID string, seq int64) []byte {
+	key := make([]byte, 0, len(runID)+1+8)
+	key = append(key, runID...)
+	key = append(key, 0)
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(seq))
+	return append(key, buf[:]...)
+}
+
+func stepKey(runID, stepID string) []byte {
+	key := make([]byte, 0, len(runID)+1+len(stepID))
+	key = append(key, runID...)
+	key = append(key, 0)
+	return append(key, stepID...)
+}
+
+func getRun(tx *bbolt.Tx, runID string) (*runRecord, error) {
+	raw := tx.Bucket(bucketRuns).Get([]byte(runID))
+	if raw == nil {
+		return nil, ErrRunNotFound
+	}
+	var run runRecord
+	if err := json.Unmarshal(raw, &run); err != nil {
+		return nil, fmt.Errorf("journal: decode run %s: %w", runID, err)
+	}
+	return &run, nil
+}
+
+func putRun(tx *bbolt.Tx, run *runRecord) error {
+	raw, err := json.Marshal(run)
+	if err != nil {
+		return err
+	}
+	return tx.Bucket(bucketRuns).Put([]byte(run.RunID), raw)
+}
+
+func getRecord(tx *bbolt.Tx, runID string, seq int64) (Record, error) {
+	raw := tx.Bucket(bucketJournal).Get(journalKey(runID, seq))
+	if raw == nil {
+		return Record{}, fmt.Errorf("journal: record %s seq %d missing", runID, seq)
+	}
+	var rec Record
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		return Record{}, fmt.Errorf("journal: decode record %s seq %d: %w", runID, seq, err)
+	}
+	return rec, nil
+}
+
+func getStepIndex(tx *bbolt.Tx, runID, stepID string) (*stepIndex, error) {
+	raw := tx.Bucket(bucketSteps).Get(stepKey(runID, stepID))
+	if raw == nil {
+		return nil, nil
+	}
+	idx := newStepIndex()
+	if err := json.Unmarshal(raw, idx); err != nil {
+		return nil, fmt.Errorf("journal: decode step %s/%s: %w", runID, stepID, err)
+	}
+	return idx, nil
+}
+
+func putStepIndex(tx *bbolt.Tx, runID, stepID string, idx *stepIndex) error {
+	raw, err := json.Marshal(idx)
+	if err != nil {
+		return err
+	}
+	return tx.Bucket(bucketSteps).Put(stepKey(runID, stepID), raw)
+}
+
+func getIdempotencyPointer(tx *bbolt.Tx, key string) (*idempotencyPointer, error) {
+	raw := tx.Bucket(bucketIdempotency).Get([]byte(key))
+	if raw == nil {
+		return nil, nil
+	}
+	var ptr idempotencyPointer
+	if err := json.Unmarshal(raw, &ptr); err != nil {
+		return nil, fmt.Errorf("journal: decode idempotency key: %w", err)
+	}
+	return &ptr, nil
+}
+
+// StartRunRequest creates a run. RunID is client generated and
+// StartIdempotencyKey makes creation safe to retry: starting again
+// with the same start key returns the existing run's RUN_STARTED
+// record with Deduplicated set, even if the retry carries a
+// different run ID, because the start key is the identity of the
+// start operation.
+type StartRunRequest struct {
+	RunID               string
+	StartIdempotencyKey string
+	AgentName           string
+	CodeVersion         string
+	Input               json.RawMessage
+	TraceID             string
+}
+
+// StartRun appends RUN_STARTED for a new run, or returns the stored
+// record for a repeated start idempotency key.
+func (s *Store) StartRun(req StartRunRequest) (AppendResult, error) {
+	if req.RunID == "" || req.StartIdempotencyKey == "" {
+		return AppendResult{}, fmt.Errorf("%w: run_id and start idempotency key are required", ErrInvalidRecord)
+	}
+	if len(req.Input) > MaxPayloadBytes {
+		return AppendResult{}, ErrPayloadTooLarge
+	}
+	var inputHash string
+	if len(req.Input) > 0 {
+		h, err := HashInput(req.Input)
+		if err != nil {
+			return AppendResult{}, err
+		}
+		inputHash = h
+	}
+	payload, err := json.Marshal(map[string]any{
+		"agent_name":            req.AgentName,
+		"code_version":          req.CodeVersion,
+		"start_idempotency_key": req.StartIdempotencyKey,
+		"input":                 json.RawMessage(orNull(req.Input)),
+	})
+	if err != nil {
+		return AppendResult{}, err
+	}
+
+	var result AppendResult
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		if ptr, err := getIdempotencyPointer(tx, req.StartIdempotencyKey); err != nil {
+			return err
+		} else if ptr != nil {
+			rec, err := getRecord(tx, ptr.RunID, ptr.Seq)
+			if err != nil {
+				return err
+			}
+			if rec.Kind != KindRunStarted {
+				return fmt.Errorf("%w: start key already used by a %s record", ErrIdempotencyConflict, rec.Kind)
+			}
+			result = AppendResult{Record: rec, Deduplicated: true}
+			return nil
+		}
+		if _, err := getRun(tx, req.RunID); err == nil {
+			return ErrRunExists
+		} else if err != ErrRunNotFound {
+			return err
+		}
+
+		now := s.now().UTC()
+		run := &runRecord{
+			RunID:               req.RunID,
+			Status:              RunStatusRunning,
+			StartIdempotencyKey: req.StartIdempotencyKey,
+			AgentName:           req.AgentName,
+			NextSeq:             1,
+			CreatedAt:           now,
+			UpdatedAt:           now,
+		}
+		rec := Record{
+			SchemaVersion:  SchemaVersion,
+			RunID:          req.RunID,
+			Seq:            0,
+			Kind:           KindRunStarted,
+			Name:           req.AgentName,
+			InputHash:      inputHash,
+			IdempotencyKey: req.StartIdempotencyKey,
+			TraceID:        req.TraceID,
+			CreatedAt:      now,
+			Payload:        payload,
+		}
+		if err := s.putRecord(tx, rec); err != nil {
+			return err
+		}
+		if err := putRun(tx, run); err != nil {
+			return err
+		}
+		result = AppendResult{Record: rec}
+		return nil
+	})
+	return result, err
+}
+
+func orNull(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage("null")
+	}
+	return raw
+}
+
+// putRecord writes a record to the journal bucket and indexes its
+// idempotency key if it has one.
+func (s *Store) putRecord(tx *bbolt.Tx, rec Record) error {
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if err := tx.Bucket(bucketJournal).Put(journalKey(rec.RunID, rec.Seq), raw); err != nil {
+		return err
+	}
+	// Index the first record that used a key. An outcome carries the
+	// same key as its intent and must not move the pointer.
+	if rec.IdempotencyKey != "" && tx.Bucket(bucketIdempotency).Get([]byte(rec.IdempotencyKey)) == nil {
+		ptr, err := json.Marshal(idempotencyPointer{RunID: rec.RunID, Seq: rec.Seq})
+		if err != nil {
+			return err
+		}
+		if err := tx.Bucket(bucketIdempotency).Put([]byte(rec.IdempotencyKey), ptr); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Append appends one record to a run's journal and returns the
+// stored record. Retries are safe: an append that repeats an
+// already-stored logical record (same step, kind, idempotency key,
+// and input hash) returns the stored record with Deduplicated set
+// and writes nothing. A record that contradicts the journal (same
+// step, different input hash; a second, different outcome) is
+// rejected and writes nothing. RUN_STARTED goes through StartRun.
+func (s *Store) Append(rec Record) (AppendResult, error) {
+	if err := validateAppend(&rec); err != nil {
+		return AppendResult{}, err
+	}
+	if len(rec.Payload) > 0 {
+		canonical, err := CanonicalJSON(rec.Payload)
+		if err != nil {
+			return AppendResult{}, err
+		}
+		rec.Payload = canonical
+	}
+
+	var result AppendResult
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		run, err := getRun(tx, rec.RunID)
+		if err != nil {
+			return err
+		}
+		if err := checkFencing(run, rec.FencingToken); err != nil {
+			return err
+		}
+
+		var idx *stepIndex
+		if rec.Kind.isStepRecord() {
+			idx, err = getStepIndex(tx, rec.RunID, rec.StepID)
+			if err != nil {
+				return err
+			}
+			if idx == nil {
+				idx = newStepIndex()
+			}
+			if err := checkStepIdentity(idx, rec); err != nil {
+				return err
+			}
+		}
+
+		// Deduplication and conflict checks. A deduplicated retry
+		// returns the stored record even if the run has since
+		// reached a terminal state; it writes nothing either way.
+		if stored, dedup, err := s.checkDuplicate(tx, run, idx, rec); err != nil {
+			return err
+		} else if dedup {
+			result = AppendResult{Record: stored, Deduplicated: true}
+			return nil
+		}
+
+		if run.Status != RunStatusRunning {
+			return fmt.Errorf("%w: %s", ErrRunTerminal, run.Status)
+		}
+		if rec.IdempotencyKey != "" {
+			ptr, err := getIdempotencyPointer(tx, rec.IdempotencyKey)
+			if err != nil {
+				return err
+			}
+			if ptr != nil {
+				// An outcome legitimately reuses its intent's key;
+				// checkDuplicate already verified the match. Any
+				// other reuse is a conflict.
+				existing, err := getRecord(tx, ptr.RunID, ptr.Seq)
+				if err != nil {
+					return err
+				}
+				sameStepOutcome := rec.Kind.isOutcome() && existing.Kind.isIntent() &&
+					existing.RunID == rec.RunID && existing.StepID == rec.StepID
+				if !sameStepOutcome {
+					return fmt.Errorf("%w: key first used by run %s seq %d", ErrIdempotencyConflict, ptr.RunID, ptr.Seq)
+				}
+			}
+		}
+
+		now := s.now().UTC()
+		rec.Seq = run.NextSeq
+		if rec.CreatedAt.IsZero() {
+			rec.CreatedAt = now
+		}
+		if err := s.putRecord(tx, rec); err != nil {
+			return err
+		}
+		run.NextSeq++
+		run.UpdatedAt = now
+		switch rec.Kind {
+		case KindRunCompleted:
+			run.Status = RunStatusCompleted
+		case KindRunFailed:
+			run.Status = RunStatusFailed
+		case KindRunHalted:
+			run.Status = RunStatusHalted
+		}
+		if err := putRun(tx, run); err != nil {
+			return err
+		}
+		if idx != nil {
+			applyToStepIndex(idx, rec)
+			if err := putStepIndex(tx, rec.RunID, rec.StepID, idx); err != nil {
+				return err
+			}
+		}
+		result = AppendResult{Record: rec}
+		return nil
+	})
+	return result, err
+}
+
+func validateAppend(rec *Record) error {
+	if rec.RunID == "" {
+		return fmt.Errorf("%w: run_id is required", ErrInvalidRecord)
+	}
+	if !rec.Kind.valid() {
+		return fmt.Errorf("%w: unknown kind %q", ErrInvalidRecord, rec.Kind)
+	}
+	if rec.Kind == KindRunStarted {
+		return fmt.Errorf("%w: RUN_STARTED goes through StartRun", ErrInvalidRecord)
+	}
+	if rec.SchemaVersion == 0 {
+		rec.SchemaVersion = SchemaVersion
+	}
+	if rec.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("%w: unsupported schema_version %d", ErrInvalidRecord, rec.SchemaVersion)
+	}
+	if len(rec.Payload) > MaxPayloadBytes {
+		return ErrPayloadTooLarge
+	}
+	if rec.Kind.isStepRecord() {
+		if rec.StepID == "" {
+			return fmt.Errorf("%w: step_id is required for %s", ErrInvalidRecord, rec.Kind)
+		}
+		if rec.Attempt == 0 {
+			rec.Attempt = 1
+		}
+		if rec.Attempt < 0 {
+			return fmt.Errorf("%w: attempt must be positive", ErrInvalidRecord)
+		}
+	}
+	if rec.Kind.isIntent() {
+		if rec.IdempotencyKey == "" {
+			return fmt.Errorf("%w: idempotency_key is required for %s", ErrInvalidRecord, rec.Kind)
+		}
+		if rec.InputHash == "" {
+			return fmt.Errorf("%w: input_hash is required for %s", ErrInvalidRecord, rec.Kind)
+		}
+	}
+	if rec.Kind.isOutcome() && rec.IdempotencyKey == "" {
+		return fmt.Errorf("%w: idempotency_key is required for %s", ErrInvalidRecord, rec.Kind)
+	}
+	return nil
+}
+
+// checkFencing enforces run ownership. Before any lease is granted
+// the token is 0 and appends carry 0. Once a lease exists, only the
+// current token may append; after a release, no append is accepted
+// until a new lease is granted with a higher token, so a zombie
+// owner cannot write in the gap.
+func checkFencing(run *runRecord, token int64) error {
+	if run.LeaseOwner == "" && run.FencingToken == 0 && token == 0 {
+		return nil
+	}
+	if run.LeaseOwner != "" && token == run.FencingToken {
+		return nil
+	}
+	return fmt.Errorf("%w: append carries token %d, run is at token %d (owner %q)",
+		ErrStaleFencingToken, token, run.FencingToken, run.LeaseOwner)
+}
+
+// checkStepIdentity rejects a record whose name or input hash
+// contradicts what the journal already holds for the step. That is
+// the divergence case: code or inputs changed under a live run.
+func checkStepIdentity(idx *stepIndex, rec Record) error {
+	if idx.Name != "" && rec.Name != "" && idx.Name != rec.Name {
+		return fmt.Errorf("%w: step %s journaled as %q, append says %q",
+			ErrDivergence, rec.StepID, idx.Name, rec.Name)
+	}
+	if idx.InputHash != "" && rec.InputHash != "" && idx.InputHash != rec.InputHash {
+		return fmt.Errorf("%w: step %s input hash changed", ErrDivergence, rec.StepID)
+	}
+	return nil
+}
+
+// checkDuplicate reports whether rec repeats an already-stored
+// logical record, returning the stored record if so. It also
+// rejects outcomes that conflict with the stored one and outcomes
+// with no intent to attach to.
+func (s *Store) checkDuplicate(tx *bbolt.Tx, run *runRecord, idx *stepIndex, rec Record) (Record, bool, error) {
+	switch {
+	case rec.Kind.isIntent():
+		if idx.IntentSeq < 0 {
+			return Record{}, false, nil
+		}
+		intent, err := getRecord(tx, rec.RunID, idx.IntentSeq)
+		if err != nil {
+			return Record{}, false, err
+		}
+		if intent.IdempotencyKey == rec.IdempotencyKey {
+			// Input hash equality is already enforced by
+			// checkStepIdentity.
+			return intent, true, nil
+		}
+		// A different key for the same step is a new logical
+		// attempt only after a journaled outcome proving no
+		// effect happened, which increments the effect epoch
+		// and derives a fresh key. Anything else is divergence:
+		// the step already has an intent, and possibly an
+		// effect, under another key.
+		if idx.OutcomeSeq >= 0 {
+			outcome, err := getRecord(tx, rec.RunID, idx.OutcomeSeq)
+			if err != nil {
+				return Record{}, false, err
+			}
+			if outcomeStatus(outcome) == OutcomeFailedNoEffect {
+				return Record{}, false, nil
+			}
+		}
+		return Record{}, false, fmt.Errorf("%w: step %s already has an intent under a different idempotency key",
+			ErrDivergence, rec.StepID)
+
+	case rec.Kind.isOutcome():
+		if idx.IntentSeq < 0 {
+			return Record{}, false, fmt.Errorf("%w: step %s", ErrNoIntent, rec.StepID)
+		}
+		intent, err := getRecord(tx, rec.RunID, idx.IntentSeq)
+		if err != nil {
+			return Record{}, false, err
+		}
+		if intent.IdempotencyKey != rec.IdempotencyKey {
+			return Record{}, false, fmt.Errorf("%w: outcome key does not match intent key for step %s",
+				ErrDivergence, rec.StepID)
+		}
+		if idx.OutcomeSeq < 0 {
+			return Record{}, false, nil
+		}
+		outcome, err := getRecord(tx, rec.RunID, idx.OutcomeSeq)
+		if err != nil {
+			return Record{}, false, err
+		}
+		if bytes.Equal(outcome.Payload, rec.Payload) {
+			return outcome, true, nil
+		}
+		return Record{}, false, fmt.Errorf("%w: step %s", ErrOutcomeConflict, rec.StepID)
+
+	case rec.Kind == KindStepCompleted:
+		if idx.CompletedSeq < 0 {
+			return Record{}, false, nil
+		}
+		completed, err := getRecord(tx, rec.RunID, idx.CompletedSeq)
+		if err != nil {
+			return Record{}, false, err
+		}
+		if bytes.Equal(completed.Payload, rec.Payload) {
+			return completed, true, nil
+		}
+		return Record{}, false, fmt.Errorf("%w: step %s already completed with a different output",
+			ErrDivergence, rec.StepID)
+
+	case rec.Kind == KindStepFailed:
+		for _, f := range idx.Failures {
+			if f.Attempt != rec.Attempt {
+				continue
+			}
+			failed, err := getRecord(tx, rec.RunID, f.Seq)
+			if err != nil {
+				return Record{}, false, err
+			}
+			if bytes.Equal(failed.Payload, rec.Payload) {
+				return failed, true, nil
+			}
+			return Record{}, false, fmt.Errorf("%w: step %s attempt %d already failed with a different error",
+				ErrDivergence, rec.StepID, rec.Attempt)
+		}
+		return Record{}, false, nil
+
+	case rec.Kind.isTerminal():
+		if run.Status == RunStatusRunning {
+			return Record{}, false, nil
+		}
+		// The terminal record is the last record in the journal:
+		// nothing appends after it.
+		terminal, err := getRecord(tx, rec.RunID, run.NextSeq-1)
+		if err != nil {
+			return Record{}, false, err
+		}
+		return terminal, true, nil
+	}
+	return Record{}, false, nil
+}
+
+func applyToStepIndex(idx *stepIndex, rec Record) {
+	if idx.Name == "" {
+		idx.Name = rec.Name
+	}
+	if idx.InputHash == "" {
+		idx.InputHash = rec.InputHash
+	}
+	if rec.Attempt > idx.Attempts {
+		idx.Attempts = rec.Attempt
+	}
+	switch {
+	case rec.Kind.isIntent():
+		idx.IntentSeq = rec.Seq
+		// A new intent after a failed_no_effect outcome starts a
+		// fresh reconciliation cycle for the step.
+		idx.OutcomeSeq = -1
+	case rec.Kind.isOutcome():
+		idx.OutcomeSeq = rec.Seq
+	case rec.Kind == KindStepCompleted:
+		idx.CompletedSeq = rec.Seq
+	case rec.Kind == KindStepFailed:
+		idx.Failures = append(idx.Failures, failureIndex{Attempt: rec.Attempt, Seq: rec.Seq})
+	}
+}
+
+// outcomeStatus reads the status field of a tool outcome payload.
+// LLM completions carry no status and count as succeeded.
+func outcomeStatus(rec Record) string {
+	if rec.Kind == KindLLMCompleted {
+		return OutcomeSucceeded
+	}
+	var payload struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(rec.Payload, &payload); err != nil || payload.Status == "" {
+		return OutcomeSucceeded
+	}
+	return payload.Status
+}
+
+func effectEpoch(rec Record) int {
+	var payload struct {
+		EffectEpoch int `json:"effect_epoch"`
+	}
+	if err := json.Unmarshal(rec.Payload, &payload); err != nil {
+		return 0
+	}
+	return payload.EffectEpoch
+}
+
+// GetRun returns the run state, or ErrRunNotFound.
+func (s *Store) GetRun(runID string) (RunState, error) {
+	var state RunState
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		run, err := getRun(tx, runID)
+		if err != nil {
+			return err
+		}
+		state = run.state()
+		return nil
+	})
+	return state, err
+}
+
+// GetJournal returns records for a run in seq order, starting after
+// afterSeq (exclusive; pass -1 for the start). A limit of 0 or less
+// returns the rest of the journal. hasMore reports whether records
+// remain beyond the returned page.
+func (s *Store) GetJournal(runID string, afterSeq int64, limit int) (records []Record, hasMore bool, err error) {
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		if _, err := getRun(tx, runID); err != nil {
+			return err
+		}
+		prefix := append([]byte(runID), 0)
+		cursor := tx.Bucket(bucketJournal).Cursor()
+		for k, v := cursor.Seek(journalKey(runID, afterSeq+1)); k != nil && bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
+			if limit > 0 && len(records) == limit {
+				hasMore = true
+				return nil
+			}
+			var rec Record
+			if err := json.Unmarshal(v, &rec); err != nil {
+				return fmt.Errorf("journal: decode record: %w", err)
+			}
+			records = append(records, rec)
+		}
+		return nil
+	})
+	return records, hasMore, err
+}
+
+// LookupIdempotencyKey returns the record that first used a key:
+// a RUN_STARTED record for a start key, or an intent record for a
+// tool or LLM key. found is false if the key was never used.
+func (s *Store) LookupIdempotencyKey(key string) (rec Record, found bool, err error) {
+	err = s.db.View(func(tx *bbolt.Tx) error {
+		ptr, err := getIdempotencyPointer(tx, key)
+		if err != nil || ptr == nil {
+			return err
+		}
+		rec, err = getRecord(tx, ptr.RunID, ptr.Seq)
+		found = err == nil
+		return err
+	})
+	return rec, found, err
+}
+
+// StepState returns the reconciliation state of one step. A step
+// with no records reports StateNotStarted; an unknown run is
+// ErrRunNotFound.
+func (s *Store) StepState(runID, stepID string) (StepState, error) {
+	var state StepState
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		if _, err := getRun(tx, runID); err != nil {
+			return err
+		}
+		idx, err := getStepIndex(tx, runID, stepID)
+		if err != nil {
+			return err
+		}
+		state, err = s.resolveStepState(tx, runID, stepID, idx)
+		return err
+	})
+	return state, err
+}
+
+// PendingIntents returns every step in the run with a journaled
+// intent and no outcome, in step ID order. These are exactly the
+// steps resume must reconcile by idempotency key before executing
+// anything.
+func (s *Store) PendingIntents(runID string) ([]StepState, error) {
+	var pending []StepState
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		if _, err := getRun(tx, runID); err != nil {
+			return err
+		}
+		prefix := append([]byte(runID), 0)
+		cursor := tx.Bucket(bucketSteps).Cursor()
+		for k, v := cursor.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
+			idx := newStepIndex()
+			if err := json.Unmarshal(v, idx); err != nil {
+				return fmt.Errorf("journal: decode step index: %w", err)
+			}
+			if idx.IntentSeq < 0 || idx.OutcomeSeq >= 0 {
+				continue
+			}
+			stepID := string(k[len(prefix):])
+			state, err := s.resolveStepState(tx, runID, stepID, idx)
+			if err != nil {
+				return err
+			}
+			pending = append(pending, state)
+		}
+		return nil
+	})
+	return pending, err
+}
+
+func (s *Store) resolveStepState(tx *bbolt.Tx, runID, stepID string, idx *stepIndex) (StepState, error) {
+	state := StepState{RunID: runID, StepID: stepID, State: StateNotStarted}
+	if idx == nil {
+		return state, nil
+	}
+	state.Name = idx.Name
+	state.InputHash = idx.InputHash
+	state.Attempts = idx.Attempts
+	load := func(seq int64) (*Record, error) {
+		if seq < 0 {
+			return nil, nil
+		}
+		rec, err := getRecord(tx, runID, seq)
+		if err != nil {
+			return nil, err
+		}
+		return &rec, nil
+	}
+	var err error
+	if state.Intent, err = load(idx.IntentSeq); err != nil {
+		return state, err
+	}
+	if state.Outcome, err = load(idx.OutcomeSeq); err != nil {
+		return state, err
+	}
+	if state.Completed, err = load(idx.CompletedSeq); err != nil {
+		return state, err
+	}
+	if len(idx.Failures) > 0 {
+		if state.LastFailure, err = load(idx.Failures[len(idx.Failures)-1].Seq); err != nil {
+			return state, err
+		}
+	}
+	if state.Intent != nil {
+		state.EffectEpoch = effectEpoch(*state.Intent)
+	}
+	switch {
+	case state.Outcome != nil:
+		state.State = StateOutcomeRecorded
+		state.OutcomeStatus = outcomeStatus(*state.Outcome)
+	case state.Intent != nil:
+		state.State = StateIntentPending
+	case state.Completed != nil:
+		state.State = StateCompleted
+	case state.LastFailure != nil:
+		state.State = StateFailed
+	}
+	return state, nil
+}
+
+// AcquireLease grants ownership of a run to owner and returns the
+// fencing token the owner must present on every append. The token
+// increments on every grant, so a previous owner's appends are
+// rejected even if it wakes up later. Acquisition fails with
+// ErrLeaseHeld while another owner's lease is unexpired; the same
+// owner may always re-acquire, which fences its previous
+// incarnation.
+func (s *Store) AcquireLease(runID, owner string, duration time.Duration) (token int64, expiresAt time.Time, err error) {
+	if owner == "" {
+		return 0, time.Time{}, fmt.Errorf("%w: lease owner is required", ErrInvalidRecord)
+	}
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		run, err := getRun(tx, runID)
+		if err != nil {
+			return err
+		}
+		now := s.now().UTC()
+		if run.LeaseOwner != "" && run.LeaseOwner != owner && now.Before(run.LeaseExpiresAt) {
+			return fmt.Errorf("%w: %q until %s", ErrLeaseHeld, run.LeaseOwner, run.LeaseExpiresAt.Format(time.RFC3339))
+		}
+		run.LeaseOwner = owner
+		run.FencingToken++
+		run.LeaseExpiresAt = now.Add(duration)
+		run.UpdatedAt = now
+		token = run.FencingToken
+		expiresAt = run.LeaseExpiresAt
+		return putRun(tx, run)
+	})
+	return token, expiresAt, err
+}
+
+// RenewLease extends the current owner's lease. The fencing token
+// does not change.
+func (s *Store) RenewLease(runID, owner string, token int64, duration time.Duration) (time.Time, error) {
+	var expiresAt time.Time
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		run, err := getRun(tx, runID)
+		if err != nil {
+			return err
+		}
+		if run.LeaseOwner != owner || run.FencingToken != token {
+			return fmt.Errorf("%w: renew by %q token %d, run owner %q token %d",
+				ErrStaleFencingToken, owner, token, run.LeaseOwner, run.FencingToken)
+		}
+		now := s.now().UTC()
+		run.LeaseExpiresAt = now.Add(duration)
+		run.UpdatedAt = now
+		expiresAt = run.LeaseExpiresAt
+		return putRun(tx, run)
+	})
+	return expiresAt, err
+}
+
+// ReleaseLease gives up ownership. The fencing token stays where it
+// is; the next grant increments it, and appends are rejected in the
+// gap (see checkFencing).
+func (s *Store) ReleaseLease(runID, owner string, token int64) error {
+	return s.db.Update(func(tx *bbolt.Tx) error {
+		run, err := getRun(tx, runID)
+		if err != nil {
+			return err
+		}
+		if run.LeaseOwner != owner || run.FencingToken != token {
+			return fmt.Errorf("%w: release by %q token %d, run owner %q token %d",
+				ErrStaleFencingToken, owner, token, run.LeaseOwner, run.FencingToken)
+		}
+		run.LeaseOwner = ""
+		run.LeaseExpiresAt = time.Time{}
+		run.UpdatedAt = s.now().UTC()
+		return putRun(tx, run)
+	})
+}
