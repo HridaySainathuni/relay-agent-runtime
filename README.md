@@ -6,8 +6,12 @@ node dies mid-run.
 
 ## Status
 
-Milestone 2 in progress (step journal and single-node resume). The
-architecture and measurement plan are in [DESIGN.md](DESIGN.md). The
+Milestone 2 (step journal and single-node resume) is implemented
+and merged to `main` in PR #6. The Python SDK listed as Milestone 3
+below, and the gRPC coordinator skeleton, landed on the same branch
+and merged in that PR; whether to renumber the milestones is still
+an open question, so the list below keeps the original numbering.
+The architecture and measurement plan are in [DESIGN.md](DESIGN.md). The
 BoltDB journal store is implemented in `internal/journal`: append
 intent/outcome records, read a run journal in seq order, restart
 survival, idempotency-key lookup, duplicate-append deduplication
@@ -141,6 +145,28 @@ RELAY_TEST_COORDINATOR_ADDR=127.0.0.1:50061 \
     PYTHONPATH=src python3 -m unittest tests.python.test_grpc_client
 ```
 
+## Tests
+
+Go tests, vet, and formatting:
+
+```sh
+go test ./... -count=1 -race
+go vet ./...
+gofmt -l .
+```
+
+Python offline tests (local journal, fake model, mock tools,
+including the subprocess SIGKILL resume test in
+`tests/python/test_process_kill.py`):
+
+```sh
+PYTHONPATH=src python3 -m unittest discover -s tests/python -v
+```
+
+The gRPC client tests skip without the `grpc` extra installed and a
+running coordinator; see the Python SDK section above for that
+integration run. No test spends on a live provider.
+
 ## Problem
 
 Agents run for minutes or hours and call tools with side effects:
@@ -183,11 +209,12 @@ Measurement scripts and raw results will live in `bench/`.
 
 ## Milestones
 
-1. Design doc
-2. Step journal and single-node resume
-3. Python SDK with recorded LLM calls
-4. Raft-replicated journal
-5. Chaos benchmark and results writeup
+1. Design doc (done)
+2. Step journal and single-node resume (done, merged in PR #6)
+3. Python SDK with recorded LLM calls (implemented, merged in
+   PR #6; renumbering still open)
+4. Raft-replicated journal (next, not done)
+5. Chaos benchmark and results writeup (not done)
 
 ## Spend cap
 

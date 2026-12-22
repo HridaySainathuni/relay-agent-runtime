@@ -2,6 +2,23 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-22: Milestone 2 merged early, numbering left open
+
+- What happened: mentor feedback on issue #2 asked for a
+  `milestone-2-journal` to `main` PR and a Python process-kill
+  resume test, both due Dec 23. PR #6 opened Dec 21 with the
+  SIGKILL test (`tests/python/test_process_kill.py`, commit
+  ab172c0) and merged to `main` the same day, closing issue #3.
+  That PR also carried the demo agent (PR #4), the gRPC
+  coordinator skeleton (PR #5), and the Python SDK, so work the
+  README lists as Milestone 3 is already on `main`.
+- Choice: keep the original milestone numbering in the README
+  and label each milestone done or not done, instead of
+  renumbering without a decision. Raft replication of the
+  journal is next; the coordinator is still single-node, with
+  no auth, TLS, OpenTelemetry trace, or chaos benchmark yet,
+  and the README numbers remain targets, not results.
+
 ## 2026-12-20: Python SDK shape (decorators, journal clients, recorded LLM)
 
 - Choice: the SDK is a src-layout package (`src/relay`, import name
