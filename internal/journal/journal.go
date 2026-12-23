@@ -5,6 +5,10 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"go.etcd.io/bbolt"
@@ -22,8 +26,13 @@ var (
 // writers, which is what makes per-run seq gapless and duplicate
 // appends deduplicate instead of racing.
 type Store struct {
-	db  *bbolt.DB
-	now func() time.Time
+	// mu guards db against Restore swapping the underlying file.
+	// Ordinary operations hold a read lock; BoltDB itself serializes
+	// writers.
+	mu   sync.RWMutex
+	db   *bbolt.DB
+	path string
+	now  func() time.Time
 }
 
 // Open opens or creates the journal store at path.
@@ -48,13 +57,100 @@ func open(path string, now func() time.Time) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("journal: init buckets: %w", err)
 	}
-	return &Store{db: db, now: now}, nil
+	return &Store{db: db, path: path, now: now}, nil
 }
 
 // Close closes the underlying BoltDB file. Reopening the same path
 // recovers the full journal, run state, and idempotency index.
 func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.db.Close()
+}
+
+// Snapshot writes a consistent copy of the whole journal database to
+// w. It is the Raft FSM snapshot: a lagging replica restores from
+// these bytes instead of replaying the full log.
+func (s *Store) Snapshot(w io.Writer) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.db.View(func(tx *bbolt.Tx) error {
+		_, err := tx.WriteTo(w)
+		return err
+	})
+}
+
+// Restore replaces the journal contents with a snapshot produced by
+// Snapshot. The snapshot is written to a sibling temp file and
+// renamed over the database, so a failed restore leaves the old
+// journal in place.
+func (s *Store) Restore(r io.Reader) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("journal: read snapshot: %w", err)
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("%w: empty snapshot", ErrInvalidRecord)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dir := filepath.Dir(s.path)
+	tmp, err := os.CreateTemp(dir, ".journal-restore-*")
+	if err != nil {
+		return fmt.Errorf("journal: restore temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("journal: write snapshot: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("journal: write snapshot: %w", err)
+	}
+	if err := s.db.Close(); err != nil {
+		return fmt.Errorf("journal: close for restore: %w", err)
+	}
+	backup := s.path + ".restore-backup"
+	_ = os.Remove(backup)
+	if err := os.Rename(s.path, backup); err != nil {
+		// Best effort: reopen the untouched database.
+		if db, oerr := bbolt.Open(s.path, 0o600, &bbolt.Options{Timeout: 5 * time.Second}); oerr == nil {
+			s.db = db
+		}
+		return fmt.Errorf("journal: restore backup: %w", err)
+	}
+	if err := os.Rename(tmpName, s.path); err != nil {
+		_ = os.Rename(backup, s.path)
+		if db, oerr := bbolt.Open(s.path, 0o600, &bbolt.Options{Timeout: 5 * time.Second}); oerr == nil {
+			s.db = db
+		}
+		return fmt.Errorf("journal: restore rename: %w", err)
+	}
+	db, err := bbolt.Open(s.path, 0o600, &bbolt.Options{Timeout: 5 * time.Second})
+	if err != nil {
+		_ = os.Remove(s.path)
+		_ = os.Rename(backup, s.path)
+		if old, oerr := bbolt.Open(s.path, 0o600, &bbolt.Options{Timeout: 5 * time.Second}); oerr == nil {
+			s.db = old
+		}
+		return fmt.Errorf("journal: open restored snapshot: %w", err)
+	}
+	err = db.Update(func(tx *bbolt.Tx) error {
+		for _, name := range [][]byte{bucketRuns, bucketJournal, bucketSteps, bucketIdempotency} {
+			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		db.Close()
+		return fmt.Errorf("journal: init restored buckets: %w", err)
+	}
+	s.db = db
+	_ = os.Remove(backup)
+	return nil
 }
 
 // runRecord is the stored form of RunState.
@@ -213,6 +309,15 @@ type StartRunRequest struct {
 // StartRun appends RUN_STARTED for a new run, or returns the stored
 // record for a repeated start idempotency key.
 func (s *Store) StartRun(req StartRunRequest) (AppendResult, error) {
+	return s.StartRunAt(req, s.now())
+}
+
+// StartRunAt is StartRun with an explicit apply time. The Raft FSM
+// passes the timestamp carried in the log command, so every replica
+// stamps the record identically instead of using its own wall clock.
+func (s *Store) StartRunAt(req StartRunRequest, at time.Time) (AppendResult, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if req.RunID == "" || req.StartIdempotencyKey == "" {
 		return AppendResult{}, fmt.Errorf("%w: run_id and start idempotency key are required", ErrInvalidRecord)
 	}
@@ -258,7 +363,7 @@ func (s *Store) StartRun(req StartRunRequest) (AppendResult, error) {
 			return err
 		}
 
-		now := s.now().UTC()
+		now := at.UTC()
 		run := &runRecord{
 			RunID:               req.RunID,
 			Status:              RunStatusRunning,
@@ -331,6 +436,15 @@ func (s *Store) putRecord(tx *bbolt.Tx, rec Record) error {
 // step, different input hash; a second, different outcome) is
 // rejected and writes nothing. RUN_STARTED goes through StartRun.
 func (s *Store) Append(rec Record) (AppendResult, error) {
+	return s.AppendAt(rec, s.now())
+}
+
+// AppendAt is Append with an explicit apply time, for the Raft FSM:
+// the log command carries the proposer's timestamp so replicas agree
+// on CreatedAt and run UpdatedAt bit for bit.
+func (s *Store) AppendAt(rec Record, at time.Time) (AppendResult, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if err := validateAppend(&rec); err != nil {
 		return AppendResult{}, err
 	}
@@ -400,7 +514,7 @@ func (s *Store) Append(rec Record) (AppendResult, error) {
 			}
 		}
 
-		now := s.now().UTC()
+		now := at.UTC()
 		rec.Seq = run.NextSeq
 		if rec.CreatedAt.IsZero() {
 			rec.CreatedAt = now
@@ -666,6 +780,8 @@ func effectEpoch(rec Record) int {
 
 // GetRun returns the run state, or ErrRunNotFound.
 func (s *Store) GetRun(runID string) (RunState, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var state RunState
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		run, err := getRun(tx, runID)
@@ -683,6 +799,8 @@ func (s *Store) GetRun(runID string) (RunState, error) {
 // returns the rest of the journal. hasMore reports whether records
 // remain beyond the returned page.
 func (s *Store) GetJournal(runID string, afterSeq int64, limit int) (records []Record, hasMore bool, err error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	err = s.db.View(func(tx *bbolt.Tx) error {
 		if _, err := getRun(tx, runID); err != nil {
 			return err
@@ -709,6 +827,8 @@ func (s *Store) GetJournal(runID string, afterSeq int64, limit int) (records []R
 // a RUN_STARTED record for a start key, or an intent record for a
 // tool or LLM key. found is false if the key was never used.
 func (s *Store) LookupIdempotencyKey(key string) (rec Record, found bool, err error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	err = s.db.View(func(tx *bbolt.Tx) error {
 		ptr, err := getIdempotencyPointer(tx, key)
 		if err != nil || ptr == nil {
@@ -725,6 +845,8 @@ func (s *Store) LookupIdempotencyKey(key string) (rec Record, found bool, err er
 // with no records reports StateNotStarted; an unknown run is
 // ErrRunNotFound.
 func (s *Store) StepState(runID, stepID string) (StepState, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var state StepState
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		if _, err := getRun(tx, runID); err != nil {
@@ -745,6 +867,8 @@ func (s *Store) StepState(runID, stepID string) (StepState, error) {
 // steps resume must reconcile by idempotency key before executing
 // anything.
 func (s *Store) PendingIntents(runID string) ([]StepState, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var pending []StepState
 	err := s.db.View(func(tx *bbolt.Tx) error {
 		if _, err := getRun(tx, runID); err != nil {
@@ -830,6 +954,15 @@ func (s *Store) resolveStepState(tx *bbolt.Tx, runID, stepID string, idx *stepIn
 // owner may always re-acquire, which fences its previous
 // incarnation.
 func (s *Store) AcquireLease(runID, owner string, duration time.Duration) (token int64, expiresAt time.Time, err error) {
+	return s.AcquireLeaseAt(runID, owner, duration, s.now())
+}
+
+// AcquireLeaseAt is AcquireLease with an explicit apply time. Lease
+// expiry is computed from at, never from a replica's wall clock, so
+// the grant decision is deterministic across the Raft cluster.
+func (s *Store) AcquireLeaseAt(runID, owner string, duration time.Duration, at time.Time) (token int64, expiresAt time.Time, err error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if owner == "" {
 		return 0, time.Time{}, fmt.Errorf("%w: lease owner is required", ErrInvalidRecord)
 	}
@@ -838,7 +971,7 @@ func (s *Store) AcquireLease(runID, owner string, duration time.Duration) (token
 		if err != nil {
 			return err
 		}
-		now := s.now().UTC()
+		now := at.UTC()
 		if run.LeaseOwner != "" && run.LeaseOwner != owner && now.Before(run.LeaseExpiresAt) {
 			return fmt.Errorf("%w: %q until %s", ErrLeaseHeld, run.LeaseOwner, run.LeaseExpiresAt.Format(time.RFC3339))
 		}
@@ -856,6 +989,14 @@ func (s *Store) AcquireLease(runID, owner string, duration time.Duration) (token
 // RenewLease extends the current owner's lease. The fencing token
 // does not change.
 func (s *Store) RenewLease(runID, owner string, token int64, duration time.Duration) (time.Time, error) {
+	return s.RenewLeaseAt(runID, owner, token, duration, s.now())
+}
+
+// RenewLeaseAt is RenewLease with an explicit apply time, for the
+// Raft FSM.
+func (s *Store) RenewLeaseAt(runID, owner string, token int64, duration time.Duration, at time.Time) (time.Time, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var expiresAt time.Time
 	err := s.db.Update(func(tx *bbolt.Tx) error {
 		run, err := getRun(tx, runID)
@@ -866,7 +1007,7 @@ func (s *Store) RenewLease(runID, owner string, token int64, duration time.Durat
 			return fmt.Errorf("%w: renew by %q token %d, run owner %q token %d",
 				ErrStaleFencingToken, owner, token, run.LeaseOwner, run.FencingToken)
 		}
-		now := s.now().UTC()
+		now := at.UTC()
 		run.LeaseExpiresAt = now.Add(duration)
 		run.UpdatedAt = now
 		expiresAt = run.LeaseExpiresAt
@@ -879,6 +1020,14 @@ func (s *Store) RenewLease(runID, owner string, token int64, duration time.Durat
 // is; the next grant increments it, and appends are rejected in the
 // gap (see checkFencing).
 func (s *Store) ReleaseLease(runID, owner string, token int64) error {
+	return s.ReleaseLeaseAt(runID, owner, token, s.now())
+}
+
+// ReleaseLeaseAt is ReleaseLease with an explicit apply time, for
+// the Raft FSM.
+func (s *Store) ReleaseLeaseAt(runID, owner string, token int64, at time.Time) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.db.Update(func(tx *bbolt.Tx) error {
 		run, err := getRun(tx, runID)
 		if err != nil {
@@ -890,7 +1039,7 @@ func (s *Store) ReleaseLease(runID, owner string, token int64) error {
 		}
 		run.LeaseOwner = ""
 		run.LeaseExpiresAt = time.Time{}
-		run.UpdatedAt = s.now().UTC()
+		run.UpdatedAt = at.UTC()
 		return putRun(tx, run)
 	})
 }
