@@ -41,8 +41,8 @@ A log of design decisions for Relay. Newest first.
   member resumes from disk. Same shape as go-job-queue's Compose
   cluster. No dynamic membership, auth, or TLS in v1.
 - Bench: `bench/raft-recovery.sh`, 20 leader-kill runs, raw JSON
-  in `bench/results-raft-recovery.json`. Recovery p50 1681.9 ms,
-  p99 1957.3 ms, 0 duplicate effects, 100% completion. Nodes are
+  in `bench/results-raft-recovery.json`. Recovery p50 1713.0 ms,
+  p99 1987.9 ms, 0 duplicate effects, 100% completion. Nodes are
   in-process over TCP localhost and the kill is a Raft shutdown,
   not SIGKILL, so this is not the headline chaos benchmark.
   Election dominates recovery at the default 1 second election

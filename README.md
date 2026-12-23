@@ -232,9 +232,9 @@ Measurement scripts and raw results live in `bench/`.
 Leader-kill recovery, 20 runs on a 3-node Raft journal cluster
 (`bench/raft-recovery.sh`, raw results in
 `bench/results-raft-recovery.json`): 0 duplicate side effects,
-100% completion, recovery p50 1681.9 ms and p99 1957.3 ms, where
+100% completion, recovery p50 1713.0 ms and p99 1987.9 ms, where
 recovery is kill issued to the first journal append the new leader
-commits and acknowledges. Election dominates (p50 1679.7 ms) with
+commits and acknowledges. Election dominates (p50 1711.3 ms) with
 the hashicorp/raft default 1 second election timeout. Honest
 limits: nodes run in one process over TCP localhost and the kill
 is a Raft shutdown, not SIGKILL of a coordinator process, so this
