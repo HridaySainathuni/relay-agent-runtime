@@ -1,21 +1,21 @@
-// Package coordinator is Relay's gRPC coordinator skeleton: the
-// relay.v1 RelayCoordinator service from DESIGN.md, wrapping the
-// single-node journal store in internal/journal.
+// Package coordinator is Relay's gRPC coordinator: the relay.v1
+// RelayCoordinator service from DESIGN.md, wrapping a journal store
+// behind the JournalStore interface. The store is either the
+// single-node BoltDB journal (internal/journal) or a Raft-replicated
+// journal node (internal/raftjournal); the RPC surface is identical
+// either way, which is the shape DESIGN.md specifies.
 //
-// Scope of this slice: proto definitions in proto/relay/v1 with
-// committed generated code (scripts/gen-proto.sh, pinned tool
-// versions), a server implementing every RPC in the design sketch
-// against the journal store, and the standard grpc.health.v1 health
-// service. Append RPCs are safe to retry: deduplication in the
-// journal store returns the stored record, so an intent append whose
+// Append RPCs are safe to retry: deduplication in the journal store
+// returns the stored record, so an intent append whose
 // acknowledgement was lost can be retried identically and the SDK
 // still executes the tool exactly once under its idempotency key.
+// Against a Raft follower, writes and replay reads fail with
+// UNAVAILABLE and the leader hint in the error message; there is no
+// write forwarding in v1.
 //
-// Not in this slice: Raft replication (writes go to this node's
-// journal directly; there is no leader check or leader hint yet),
-// the Python SDK, auth, and TLS. Per DESIGN.md nothing here is safe
-// to expose on an untrusted network; bind to localhost or a private
-// network only.
+// Not in this slice: auth and TLS. Per DESIGN.md nothing here is
+// safe to expose on an untrusted network; bind to localhost or a
+// private network only.
 package coordinator
 
 import (
@@ -52,16 +52,29 @@ const (
 	MaxJournalPageSize     = 1000
 )
 
+// JournalStore is the journal surface the coordinator serves.
+// journal.Store (single node) and raftjournal.Node (Raft-replicated,
+// leader-only writes and replay reads) both implement it.
+type JournalStore interface {
+	StartRun(req journal.StartRunRequest) (journal.AppendResult, error)
+	Append(rec journal.Record) (journal.AppendResult, error)
+	GetRun(runID string) (journal.RunState, error)
+	GetJournal(runID string, afterSeq int64, limit int) ([]journal.Record, bool, error)
+	AcquireLease(runID, owner string, duration time.Duration) (int64, time.Time, error)
+	RenewLease(runID, owner string, token int64, duration time.Duration) (time.Time, error)
+	ReleaseLease(runID, owner string, token int64) error
+}
+
 // Server implements relayv1.RelayCoordinatorServer over a journal
 // store. It is safe for concurrent use; the store serializes writes.
 type Server struct {
 	relayv1.UnimplementedRelayCoordinatorServer
-	store  *journal.Store
+	store  JournalStore
 	health *health.Server
 }
 
 // New returns a coordinator server wrapping store.
-func New(store *journal.Store) *Server {
+func New(store JournalStore) *Server {
 	h := health.NewServer()
 	h.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 	h.SetServingStatus(relayv1.RelayCoordinator_ServiceDesc.ServiceName,
@@ -529,8 +542,8 @@ func runStatus(s journal.RunStatus) relayv1.RunStatus {
 // mapError maps journal errors to gRPC codes per DESIGN.md:
 // FAILED_PRECONDITION for divergence and stale fencing token,
 // NOT_FOUND for an unknown run, RESOURCE_EXHAUSTED for a payload
-// over the size cap, INVALID_ARGUMENT for a malformed record.
-// UNAVAILABLE (not leader, with a leader hint) arrives with Raft.
+// over the size cap, INVALID_ARGUMENT for a malformed record, and
+// UNAVAILABLE for not-leader, with the leader hint in the message.
 func mapError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
@@ -539,6 +552,8 @@ func mapError(ctx context.Context, err error) error {
 		return status.Error(codes.Canceled, ctxErr.Error())
 	}
 	switch {
+	case errors.Is(err, journal.ErrNotLeader):
+		return status.Error(codes.Unavailable, err.Error())
 	case errors.Is(err, journal.ErrRunNotFound):
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, journal.ErrPayloadTooLarge):

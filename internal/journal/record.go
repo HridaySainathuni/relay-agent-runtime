@@ -1,12 +1,13 @@
-// Package journal is Relay's single-node step journal store.
+// Package journal is Relay's step journal store.
 //
 // It implements the record format, deduplication rules, and BoltDB
 // buckets from DESIGN.md (mirrored from relay/DESIGN.md in
 // go-job-queue): runs, journal, steps, and idempotency. Appends are
 // deduplicating and always return the record that was actually
 // stored, so a caller retrying after a lost acknowledgement never
-// acts on an unstored record. This slice is single-node only: there
-// is no Raft replication, no gRPC surface, and no SDK yet.
+// acts on an unstored record. The store itself is one BoltDB file;
+// internal/raftjournal replicates it through Raft by applying the
+// same operations, with explicit apply times, on every replica.
 package journal
 
 import (
@@ -187,7 +188,29 @@ var (
 	ErrIdempotencyConflict = errors.New("journal: idempotency key already used by a different record")
 	ErrLeaseHeld           = errors.New("journal: run lease held by another owner")
 	ErrInvalidRecord       = errors.New("journal: invalid record")
+	// ErrNotLeader is returned by the Raft-replicated store when a
+	// write or replay read reaches a follower. Writes and reads for
+	// replay go to the leader only (DESIGN.md); the concrete error
+	// is *NotLeaderError and carries the leader hint.
+	ErrNotLeader = errors.New("journal: not the leader")
 )
+
+// NotLeaderError is ErrNotLeader with the current leader hint, when
+// one is known. LeaderID and LeaderAddress are empty during an
+// election.
+type NotLeaderError struct {
+	LeaderID      string
+	LeaderAddress string
+}
+
+func (e *NotLeaderError) Error() string {
+	if e.LeaderID == "" {
+		return ErrNotLeader.Error() + " (no leader known)"
+	}
+	return fmt.Sprintf("%s (leader is %s at %s)", ErrNotLeader, e.LeaderID, e.LeaderAddress)
+}
+
+func (e *NotLeaderError) Unwrap() error { return ErrNotLeader }
 
 // DeriveIdempotencyKey derives the idempotency key for one logical
 // tool or LLM call, exactly as specified in DESIGN.md. The key
