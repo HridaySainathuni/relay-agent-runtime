@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,7 +20,12 @@ var (
 	bucketJournal     = []byte("journal")
 	bucketSteps       = []byte("steps")
 	bucketIdempotency = []byte("idempotency")
+	bucketMeta        = []byte("meta")
 )
+
+// keyAppliedIndex in the meta bucket holds the highest Raft log
+// index applied to this store. See ApplyOperationOnce.
+var keyAppliedIndex = []byte("applied_index")
 
 // Store is a BoltDB-backed journal store. One append is one BoltDB
 // transaction. A Store is safe for concurrent use; BoltDB serializes
@@ -46,7 +52,7 @@ func open(path string, now func() time.Time) (*Store, error) {
 		return nil, fmt.Errorf("journal: open %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bbolt.Tx) error {
-		for _, name := range [][]byte{bucketRuns, bucketJournal, bucketSteps, bucketIdempotency} {
+		for _, name := range [][]byte{bucketRuns, bucketJournal, bucketSteps, bucketIdempotency, bucketMeta} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -137,7 +143,7 @@ func (s *Store) Restore(r io.Reader) error {
 		return fmt.Errorf("journal: open restored snapshot: %w", err)
 	}
 	err = db.Update(func(tx *bbolt.Tx) error {
-		for _, name := range [][]byte{bucketRuns, bucketJournal, bucketSteps, bucketIdempotency} {
+		for _, name := range [][]byte{bucketRuns, bucketJournal, bucketSteps, bucketIdempotency, bucketMeta} {
 			if _, err := tx.CreateBucketIfNotExists(name); err != nil {
 				return err
 			}
@@ -291,6 +297,194 @@ func getIdempotencyPointer(tx *bbolt.Tx, key string) (*idempotencyPointer, error
 	return &ptr, nil
 }
 
+// OperationKind names one replicated journal mutation. The Raft log
+// command carries an Operation; the FSM applies it through
+// ApplyOperationOnce.
+type OperationKind string
+
+const (
+	OpStartRun     OperationKind = "start_run"
+	OpAppend       OperationKind = "append"
+	OpAcquireLease OperationKind = "acquire_lease"
+	OpRenewLease   OperationKind = "renew_lease"
+	OpReleaseLease OperationKind = "release_lease"
+)
+
+// LeaseOperation is the payload of a lease Operation.
+type LeaseOperation struct {
+	RunID    string        `json:"run_id"`
+	Owner    string        `json:"owner"`
+	Token    int64         `json:"token,omitempty"`
+	Duration time.Duration `json:"duration,omitempty"`
+}
+
+// Operation is one journal mutation, as replicated through Raft.
+type Operation struct {
+	Kind     OperationKind    `json:"kind"`
+	StartRun *StartRunRequest `json:"start_run,omitempty"`
+	Record   *Record          `json:"record,omitempty"`
+	Lease    *LeaseOperation  `json:"lease,omitempty"`
+}
+
+// OperationResult is what applying an Operation produced. Append is
+// set for OpStartRun and OpAppend; Token and ExpiresAt for lease
+// grants and renewals.
+type OperationResult struct {
+	Append    AppendResult
+	Token     int64
+	ExpiresAt time.Time
+}
+
+// ApplyOperationOnce applies op at Raft log index, exactly once.
+// hashicorp/raft replays the log to the FSM when a node restarts
+// without a snapshot, so an operation that is not naturally
+// idempotent (a lease grant increments the fencing token) would
+// corrupt state on replay. The applied index is recorded in the
+// meta bucket in the same BoltDB transaction as the operation
+// itself, so a crash cannot commit one without the other, and a
+// replayed index is skipped. Deterministic operation errors
+// (divergence, lease held, stale fencing token) also mark the
+// index applied: the decision was made, and re-deciding it against
+// later state could flip it. Storage errors roll back and leave
+// the index unapplied for retry.
+//
+// Calls with a nonzero index must be sequential, which the Raft
+// FSM guarantees. Index 0 means untracked (single-node use) and
+// always applies. The returned applied flag is false when the
+// index was already applied and op was skipped.
+func (s *Store) ApplyOperationOnce(index uint64, op Operation, at time.Time) (OperationResult, bool, error) {
+	switch op.Kind {
+	case OpStartRun:
+		if op.StartRun == nil {
+			return s.markApplied(index, fmt.Errorf("%w: start_run operation without request", ErrInvalidRecord))
+		}
+		res, applied, err := s.startRunAt(index, *op.StartRun, at)
+		return OperationResult{Append: res}, applied, err
+	case OpAppend:
+		if op.Record == nil {
+			return s.markApplied(index, fmt.Errorf("%w: append operation without record", ErrInvalidRecord))
+		}
+		res, applied, err := s.appendAt(index, *op.Record, at)
+		return OperationResult{Append: res}, applied, err
+	case OpAcquireLease, OpRenewLease, OpReleaseLease:
+		if op.Lease == nil {
+			return s.markApplied(index, fmt.Errorf("%w: %s operation without lease", ErrInvalidRecord, op.Kind))
+		}
+		switch op.Kind {
+		case OpAcquireLease:
+			token, expires, applied, err := s.acquireLeaseAt(index, op.Lease.RunID, op.Lease.Owner, op.Lease.Duration, at)
+			return OperationResult{Token: token, ExpiresAt: expires}, applied, err
+		case OpRenewLease:
+			expires, applied, err := s.renewLeaseAt(index, op.Lease.RunID, op.Lease.Owner, op.Lease.Token, op.Lease.Duration, at)
+			return OperationResult{ExpiresAt: expires}, applied, err
+		default:
+			applied, err := s.releaseLeaseAt(index, op.Lease.RunID, op.Lease.Owner, op.Lease.Token, at)
+			return OperationResult{}, applied, err
+		}
+	default:
+		return s.markApplied(index, fmt.Errorf("%w: unknown operation %q", ErrInvalidRecord, op.Kind))
+	}
+}
+
+// markApplied records index as applied without changing journal
+// state, for operations that failed validation before reaching the
+// store. It returns the validation error unless the index was
+// already applied, in which case the replay is skipped silently.
+func (s *Store) markApplied(index uint64, opErr error) (OperationResult, bool, error) {
+	applied, err := s.applyOnce(index, func(tx *bbolt.Tx) error { return nil })
+	if err != nil {
+		return OperationResult{}, false, err
+	}
+	if !applied {
+		return OperationResult{}, false, nil
+	}
+	return OperationResult{}, true, opErr
+}
+
+// alreadyApplied reports whether index has been applied. Index 0 is
+// untracked and never already applied.
+func (s *Store) alreadyApplied(index uint64) bool {
+	if index == 0 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	applied := false
+	_ = s.db.View(func(tx *bbolt.Tx) error {
+		applied = appliedIndex(tx) >= index
+		return nil
+	})
+	return applied
+}
+
+func appliedIndex(tx *bbolt.Tx) uint64 {
+	bucket := tx.Bucket(bucketMeta)
+	if bucket == nil {
+		return 0
+	}
+	raw := bucket.Get(keyAppliedIndex)
+	if len(raw) != 8 {
+		return 0
+	}
+	return binary.BigEndian.Uint64(raw)
+}
+
+// isDeterministicOpError reports whether err is a journal decision
+// (divergence, lease held, and friends) rather than a storage
+// failure. Decisions mark the log index applied; storage failures
+// roll back for retry.
+func isDeterministicOpError(err error) bool {
+	for _, sentinel := range []error{
+		ErrRunNotFound, ErrRunExists, ErrRunTerminal, ErrDivergence,
+		ErrStaleFencingToken, ErrPayloadTooLarge, ErrNoIntent,
+		ErrOutcomeConflict, ErrIdempotencyConflict, ErrLeaseHeld,
+		ErrInvalidRecord,
+	} {
+		if errors.Is(err, sentinel) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyOnce runs fn in one BoltDB transaction and records index as
+// applied in the same transaction. fn must not write before
+// returning a deterministic operation error; every journal
+// operation validates first and writes last, which is what makes
+// committing the index alongside a decision error safe.
+func (s *Store) applyOnce(index uint64, fn func(tx *bbolt.Tx) error) (bool, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	applied := true
+	var opErr error
+	err := s.db.Update(func(tx *bbolt.Tx) error {
+		if index > 0 && appliedIndex(tx) >= index {
+			applied = false
+			return nil
+		}
+		opErr = fn(tx)
+		if opErr != nil && !isDeterministicOpError(opErr) {
+			return opErr
+		}
+		if index > 0 {
+			bucket, err := tx.CreateBucketIfNotExists(bucketMeta)
+			if err != nil {
+				return err
+			}
+			var raw [8]byte
+			binary.BigEndian.PutUint64(raw[:], index)
+			if err := bucket.Put(keyAppliedIndex, raw[:]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return applied, opErr
+}
+
 // StartRunRequest creates a run. RunID is client generated and
 // StartIdempotencyKey makes creation safe to retry: starting again
 // with the same start key returns the existing run's RUN_STARTED
@@ -298,12 +492,12 @@ func getIdempotencyPointer(tx *bbolt.Tx, key string) (*idempotencyPointer, error
 // different run ID, because the start key is the identity of the
 // start operation.
 type StartRunRequest struct {
-	RunID               string
-	StartIdempotencyKey string
-	AgentName           string
-	CodeVersion         string
-	Input               json.RawMessage
-	TraceID             string
+	RunID               string          `json:"run_id"`
+	StartIdempotencyKey string          `json:"start_idempotency_key"`
+	AgentName           string          `json:"agent_name,omitempty"`
+	CodeVersion         string          `json:"code_version,omitempty"`
+	Input               json.RawMessage `json:"input,omitempty"`
+	TraceID             string          `json:"trace_id,omitempty"`
 }
 
 // StartRun appends RUN_STARTED for a new run, or returns the stored
@@ -316,19 +510,35 @@ func (s *Store) StartRun(req StartRunRequest) (AppendResult, error) {
 // passes the timestamp carried in the log command, so every replica
 // stamps the record identically instead of using its own wall clock.
 func (s *Store) StartRunAt(req StartRunRequest, at time.Time) (AppendResult, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	res, _, err := s.startRunAt(0, req, at)
+	return res, err
+}
+
+func (s *Store) startRunAt(index uint64, req StartRunRequest, at time.Time) (AppendResult, bool, error) {
+	if s.alreadyApplied(index) {
+		return AppendResult{}, false, nil
+	}
+	prepErr := func(err error) (AppendResult, bool, error) {
+		_, applied, markErr := s.markApplied(index, err)
+		if markErr != nil {
+			return AppendResult{}, false, markErr
+		}
+		if !applied {
+			return AppendResult{}, false, nil
+		}
+		return AppendResult{}, true, err
+	}
 	if req.RunID == "" || req.StartIdempotencyKey == "" {
-		return AppendResult{}, fmt.Errorf("%w: run_id and start idempotency key are required", ErrInvalidRecord)
+		return prepErr(fmt.Errorf("%w: run_id and start idempotency key are required", ErrInvalidRecord))
 	}
 	if len(req.Input) > MaxPayloadBytes {
-		return AppendResult{}, ErrPayloadTooLarge
+		return prepErr(ErrPayloadTooLarge)
 	}
 	var inputHash string
 	if len(req.Input) > 0 {
 		h, err := HashInput(req.Input)
 		if err != nil {
-			return AppendResult{}, err
+			return prepErr(err)
 		}
 		inputHash = h
 	}
@@ -339,11 +549,11 @@ func (s *Store) StartRunAt(req StartRunRequest, at time.Time) (AppendResult, err
 		"input":                 json.RawMessage(orNull(req.Input)),
 	})
 	if err != nil {
-		return AppendResult{}, err
+		return prepErr(err)
 	}
 
 	var result AppendResult
-	err = s.db.Update(func(tx *bbolt.Tx) error {
+	applied, err := s.applyOnce(index, func(tx *bbolt.Tx) error {
 		if ptr, err := getIdempotencyPointer(tx, req.StartIdempotencyKey); err != nil {
 			return err
 		} else if ptr != nil {
@@ -394,7 +604,7 @@ func (s *Store) StartRunAt(req StartRunRequest, at time.Time) (AppendResult, err
 		result = AppendResult{Record: rec}
 		return nil
 	})
-	return result, err
+	return result, applied, err
 }
 
 func orNull(raw json.RawMessage) json.RawMessage {
@@ -443,21 +653,37 @@ func (s *Store) Append(rec Record) (AppendResult, error) {
 // the log command carries the proposer's timestamp so replicas agree
 // on CreatedAt and run UpdatedAt bit for bit.
 func (s *Store) AppendAt(rec Record, at time.Time) (AppendResult, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	res, _, err := s.appendAt(0, rec, at)
+	return res, err
+}
+
+func (s *Store) appendAt(index uint64, rec Record, at time.Time) (AppendResult, bool, error) {
+	if s.alreadyApplied(index) {
+		return AppendResult{}, false, nil
+	}
+	prepErr := func(err error) (AppendResult, bool, error) {
+		_, applied, markErr := s.markApplied(index, err)
+		if markErr != nil {
+			return AppendResult{}, false, markErr
+		}
+		if !applied {
+			return AppendResult{}, false, nil
+		}
+		return AppendResult{}, true, err
+	}
 	if err := validateAppend(&rec); err != nil {
-		return AppendResult{}, err
+		return prepErr(err)
 	}
 	if len(rec.Payload) > 0 {
 		canonical, err := CanonicalJSON(rec.Payload)
 		if err != nil {
-			return AppendResult{}, err
+			return prepErr(err)
 		}
 		rec.Payload = canonical
 	}
 
 	var result AppendResult
-	err := s.db.Update(func(tx *bbolt.Tx) error {
+	applied, err := s.applyOnce(index, func(tx *bbolt.Tx) error {
 		run, err := getRun(tx, rec.RunID)
 		if err != nil {
 			return err
@@ -544,7 +770,7 @@ func (s *Store) AppendAt(rec Record, at time.Time) (AppendResult, error) {
 		result = AppendResult{Record: rec}
 		return nil
 	})
-	return result, err
+	return result, applied, err
 }
 
 func validateAppend(rec *Record) error {
@@ -961,12 +1187,25 @@ func (s *Store) AcquireLease(runID, owner string, duration time.Duration) (token
 // expiry is computed from at, never from a replica's wall clock, so
 // the grant decision is deterministic across the Raft cluster.
 func (s *Store) AcquireLeaseAt(runID, owner string, duration time.Duration, at time.Time) (token int64, expiresAt time.Time, err error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if owner == "" {
-		return 0, time.Time{}, fmt.Errorf("%w: lease owner is required", ErrInvalidRecord)
+	token, expiresAt, _, err = s.acquireLeaseAt(0, runID, owner, duration, at)
+	return token, expiresAt, err
+}
+
+func (s *Store) acquireLeaseAt(index uint64, runID, owner string, duration time.Duration, at time.Time) (token int64, expiresAt time.Time, applied bool, err error) {
+	if s.alreadyApplied(index) {
+		return 0, time.Time{}, false, nil
 	}
-	err = s.db.Update(func(tx *bbolt.Tx) error {
+	if owner == "" {
+		_, applied, markErr := s.markApplied(index, fmt.Errorf("%w: lease owner is required", ErrInvalidRecord))
+		if markErr != nil {
+			return 0, time.Time{}, false, markErr
+		}
+		if !applied {
+			return 0, time.Time{}, false, nil
+		}
+		return 0, time.Time{}, true, fmt.Errorf("%w: lease owner is required", ErrInvalidRecord)
+	}
+	applied, err = s.applyOnce(index, func(tx *bbolt.Tx) error {
 		run, err := getRun(tx, runID)
 		if err != nil {
 			return err
@@ -983,7 +1222,7 @@ func (s *Store) AcquireLeaseAt(runID, owner string, duration time.Duration, at t
 		expiresAt = run.LeaseExpiresAt
 		return putRun(tx, run)
 	})
-	return token, expiresAt, err
+	return token, expiresAt, applied, err
 }
 
 // RenewLease extends the current owner's lease. The fencing token
@@ -995,10 +1234,16 @@ func (s *Store) RenewLease(runID, owner string, token int64, duration time.Durat
 // RenewLeaseAt is RenewLease with an explicit apply time, for the
 // Raft FSM.
 func (s *Store) RenewLeaseAt(runID, owner string, token int64, duration time.Duration, at time.Time) (time.Time, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	expiresAt, _, err := s.renewLeaseAt(0, runID, owner, token, duration, at)
+	return expiresAt, err
+}
+
+func (s *Store) renewLeaseAt(index uint64, runID, owner string, token int64, duration time.Duration, at time.Time) (time.Time, bool, error) {
+	if s.alreadyApplied(index) {
+		return time.Time{}, false, nil
+	}
 	var expiresAt time.Time
-	err := s.db.Update(func(tx *bbolt.Tx) error {
+	applied, err := s.applyOnce(index, func(tx *bbolt.Tx) error {
 		run, err := getRun(tx, runID)
 		if err != nil {
 			return err
@@ -1013,7 +1258,7 @@ func (s *Store) RenewLeaseAt(runID, owner string, token int64, duration time.Dur
 		expiresAt = run.LeaseExpiresAt
 		return putRun(tx, run)
 	})
-	return expiresAt, err
+	return expiresAt, applied, err
 }
 
 // ReleaseLease gives up ownership. The fencing token stays where it
@@ -1026,9 +1271,15 @@ func (s *Store) ReleaseLease(runID, owner string, token int64) error {
 // ReleaseLeaseAt is ReleaseLease with an explicit apply time, for
 // the Raft FSM.
 func (s *Store) ReleaseLeaseAt(runID, owner string, token int64, at time.Time) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.db.Update(func(tx *bbolt.Tx) error {
+	_, err := s.releaseLeaseAt(0, runID, owner, token, at)
+	return err
+}
+
+func (s *Store) releaseLeaseAt(index uint64, runID, owner string, token int64, at time.Time) (bool, error) {
+	if s.alreadyApplied(index) {
+		return false, nil
+	}
+	return s.applyOnce(index, func(tx *bbolt.Tx) error {
 		run, err := getRun(tx, runID)
 		if err != nil {
 			return err

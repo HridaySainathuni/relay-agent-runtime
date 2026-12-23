@@ -117,3 +117,80 @@ func TestSnapshotRestore(t *testing.T) {
 		t.Fatalf("append after restore seq = %d, want 2", res.Record.Seq)
 	}
 }
+
+// TestApplyOperationOnceReplay pins the restart-replay contract:
+// hashicorp/raft replays the log to the FSM when a node restarts
+// without a snapshot, so re-applying the same log indexes must not
+// re-grant leases, duplicate records, or flip a failed acquire into
+// a grant against later state.
+func TestApplyOperationOnceReplay(t *testing.T) {
+	store := openTestStore(t)
+	at := time.Date(2026, 12, 23, 17, 0, 0, 0, time.UTC)
+	ops := []Operation{
+		{Kind: OpStartRun, StartRun: &StartRunRequest{
+			RunID: "run-1", StartIdempotencyKey: "start-run-1", AgentName: "research-agent",
+		}},
+		{Kind: OpAcquireLease, Lease: &LeaseOperation{RunID: "run-1", Owner: "worker-1", Duration: 30 * time.Second}},
+		// Fails: worker-1 holds the lease. Replay must not grant it
+		// later, after the release below.
+		{Kind: OpAcquireLease, Lease: &LeaseOperation{RunID: "run-1", Owner: "worker-2", Duration: 30 * time.Second}},
+		{Kind: OpAppend, Record: func() *Record {
+			rec := toolIntent("run-1", "0", "key-0", "hash-0")
+			rec.FencingToken = 1
+			return &rec
+		}()},
+		{Kind: OpReleaseLease, Lease: &LeaseOperation{RunID: "run-1", Owner: "worker-1", Token: 1}},
+	}
+	for i, op := range ops {
+		index := uint64(i + 1)
+		_, applied, err := store.ApplyOperationOnce(index, op, at.Add(time.Duration(i)*time.Second))
+		if !applied {
+			t.Fatalf("op %d (%s) not applied", index, op.Kind)
+		}
+		if i == 2 {
+			if err == nil {
+				t.Fatal("conflicting acquire unexpectedly succeeded")
+			}
+		} else if err != nil {
+			t.Fatalf("op %d (%s): %v", index, op.Kind, err)
+		}
+	}
+	before, err := store.GetRun("run-1")
+	if err != nil {
+		t.Fatalf("GetRun: %v", err)
+	}
+	if before.FencingToken != 1 || before.LeaseOwner != "" || before.JournalLength != 2 {
+		t.Fatalf("state before replay = %+v, want token 1, no owner, journal 2", before)
+	}
+
+	// Replay the whole log, as a restart without a snapshot does.
+	for i, op := range ops {
+		index := uint64(i + 1)
+		_, applied, err := store.ApplyOperationOnce(index, op, at.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			t.Fatalf("replay op %d (%s): %v", index, op.Kind, err)
+		}
+		if applied {
+			t.Fatalf("replay op %d (%s) applied again", index, op.Kind)
+		}
+	}
+	after, err := store.GetRun("run-1")
+	if err != nil {
+		t.Fatalf("GetRun after replay: %v", err)
+	}
+	if after != before {
+		t.Fatalf("replay changed state:\nbefore %+v\nafter  %+v", before, after)
+	}
+
+	// The next index still applies normally.
+	res, applied, err := store.ApplyOperationOnce(6, Operation{
+		Kind:  OpAcquireLease,
+		Lease: &LeaseOperation{RunID: "run-1", Owner: "worker-2", Duration: 30 * time.Second},
+	}, at.Add(time.Minute))
+	if err != nil || !applied {
+		t.Fatalf("op 6: applied=%v err=%v", applied, err)
+	}
+	if res.Token != 2 {
+		t.Fatalf("op 6 token = %d, want 2", res.Token)
+	}
+}
