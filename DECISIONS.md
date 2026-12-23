@@ -2,6 +2,55 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-23: Raft-replicated journal shape (Week 3 slice)
+
+- Choice: `internal/raftjournal` replicates the journal through
+  hashicorp/raft v1.7.3 and raft-boltdb v2.3.1, the versions
+  go-job-queue already uses. Journal appends and run lease
+  operations are Raft log commands applied by the FSM to the same
+  BoltDB journal store the single-node coordinator uses, behind a
+  `coordinator.JournalStore` interface both stores implement. One
+  append is one log entry, no batching, per DESIGN.md.
+- Determinism: every log command carries the proposer's timestamp
+  and the FSM applies it with the journal store's explicit-time
+  methods, so replicas stamp records and lease expiries
+  identically. Writes and replay reads go to the leader only; a
+  follower returns `journal.NotLeaderError` with the leader hint,
+  which the coordinator maps to UNAVAILABLE. Leader reads run
+  VerifyLeader plus a Raft barrier, so a freshly elected leader
+  cannot answer a resume read before applying the previous term's
+  committed intent. The barrier costs one log entry per read;
+  correctness wins in v1.
+- Replay safety: hashicorp/raft replays the log to the FSM when a
+  node restarts without a snapshot. Appends deduplicate, but a
+  lease grant increments the fencing token, so replay corrupted
+  fencing until the applied log index was recorded in the journal
+  database in the same BoltDB transaction as each operation
+  (`journal.Store.ApplyOperationOnce`). Deterministic operation
+  errors mark the index applied too, so a failed acquire cannot
+  flip into a grant when replayed against later state.
+- Snapshot: the FSM snapshot is a consistent copy of the journal
+  BoltDB file, captured at snapshot time and held in memory until
+  Persist. That is the real snapshot DESIGN.md requires before
+  claiming lagging-node catch-up or log compaction; a test forces
+  compaction while a follower is down and the follower catches up
+  by snapshot restore. Holding the copy in memory is the v1
+  tradeoff.
+- Cluster shape: static peer list, every member started with the
+  same list, a fresh member bootstraps with it and a restarting
+  member resumes from disk. Same shape as go-job-queue's Compose
+  cluster. No dynamic membership, auth, or TLS in v1.
+- Bench: `bench/raft-recovery.sh`, 20 leader-kill runs, raw JSON
+  in `bench/results-raft-recovery.json`. Recovery p50 1681.9 ms,
+  p99 1957.3 ms, 0 duplicate effects, 100% completion. Nodes are
+  in-process over TCP localhost and the kill is a Raft shutdown,
+  not SIGKILL, so this is not the headline chaos benchmark.
+  Election dominates recovery at the default 1 second election
+  timeout; tuning it is an open question below.
+- Not in this slice: OpenTelemetry trace per run (the other Week 3
+  mentor item), Docker Compose cluster, toxiproxy partitions,
+  Prometheus metrics, and the 1,000-run chaos benchmark.
+
 ## 2026-12-22: Milestone 2 merged early, numbering left open
 
 - What happened: mentor feedback on issue #2 asked for a
