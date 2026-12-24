@@ -2,6 +2,32 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-24: Chaos harness shape (50-run start of the headline set)
+
+- Choice: `bench/chaos` runs the full 20-step demo agent against
+  a 3-node Raft journal cluster in-process, kills the leader at a
+  seeded random step, and resumes the same run on the new leader.
+  The demo runner now takes a `demo.Store` interface, so the
+  identical agent code runs on the single-node journal and on a
+  Raft node. Kill points: 3/4 after a uniformly chosen step
+  commits, 1/4 after the email effect and before TOOL_OUTCOME
+  commits, so the reconciliation window is covered by
+  construction and the phase counts are reported (seed 20261224:
+  36 and 14 of 50). Metrics follow DESIGN.md's exact definitions,
+  including tokens re-spent split from in-flight re-calls.
+- Measured, 50 runs (`bench/results-chaos-50.json`): 0 duplicate
+  effects, 100% completion, 0 tokens re-spent, recovery p50
+  1698.8 ms and p99 2736.6 ms. The p99 misses the 2 second
+  target; election at the default 1 second timeout dominates
+  (p99 2725.9 ms), so election timeout tuning is the lever, not
+  journal work. The target stays labelled a target.
+- Tradeoff accepted: in-process nodes, Raft shutdown instead of
+  SIGKILL, and the agent stops at the kill point instead of
+  surviving it and retrying against the new leader. Those are
+  the Compose headline-set properties, still open with the
+  1,000-run set. Recorded responses and the mock tool keep spend
+  at $0.
+
 ## 2026-12-23: Raft-replicated journal shape (Week 3 slice)
 
 - Choice: `internal/raftjournal` replicates the journal through
