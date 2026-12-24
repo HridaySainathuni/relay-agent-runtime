@@ -52,8 +52,9 @@ calls with replay, a gRPC journal client for the coordinator, and
 a local file journal client with the same semantics for offline
 and embedded use. No auth or TLS yet, so do not expose the
 coordinator on an untrusted network. The headline numbers below
-are still targets, not results; the one measured result so far is
-the leader-kill recovery bench described under Bench.
+are still targets, not results; the measured results so far are
+the leader-kill recovery bench and the 50-run chaos bench
+described under Bench.
 
 ## Demo
 
@@ -212,8 +213,10 @@ journal replicates through a Raft cluster.
 - Prometheus metrics, Docker Compose for a 3-node cluster,
   toxiproxy for network faults in chaos tests (planned).
 - Demo agent: a 20-step research task ending in a mock email send
-  (implemented in `internal/demo`). A chaos script kills the
-  leader at a random step and the run resumes (planned with Raft).
+  (implemented in `internal/demo`). The chaos harness in
+  `bench/chaos` kills the Raft leader at a seeded random step and
+  the run resumes on the new leader (50 runs measured; the
+  1,000-run headline set under Docker Compose is still planned).
 
 ## Targets (not results yet)
 
@@ -228,6 +231,24 @@ Measured across 1,000 chaos runs with recorded LLM responses:
 Measurement scripts and raw results live in `bench/`.
 
 ## Bench
+
+Chaos leader-kill, 50 full demo runs on a 3-node Raft journal
+cluster (`bench/chaos.sh`, seed 20261224, raw results in
+`bench/results-chaos-50.json`): the leader is killed after a
+seeded random step commits (36 runs, 19 of 20 steps hit) or after
+the mock email effect and before its outcome commits (14 runs,
+all reconciled by idempotency key on resume). Measured: 0
+duplicate side effects, 100% completion, 0 LLM tokens re-spent,
+recovery p50 1698.8 ms and p99 2736.6 ms (kill issued to first
+append the new leader commits and acknowledges). The p99 is above
+the 2 second target below; election dominates (p50 1689.2 ms,
+p99 2725.9 ms) at the hashicorp/raft default 1 second election
+timeout, and tuning that is still open. Honest limits: nodes run
+in one process over TCP localhost, the kill is a Raft shutdown
+rather than SIGKILL under Docker Compose, and the agent stops at
+the kill point instead of surviving it, so this is the start of
+the headline set, not the 1,000-run result. Targets above stay
+labelled as targets until that set runs.
 
 Leader-kill recovery, 20 runs on a 3-node Raft journal cluster
 (`bench/raft-recovery.sh`, raw results in
@@ -250,8 +271,9 @@ does not yet prove the 1,000-run chaos target above.
    `milestone-3-raft-journal`: leader-only writes and replay reads,
    follower catch-up by log and by FSM snapshot, leader-kill resume
    with exactly one mock effect, recovery bench in `bench/`)
-5. Chaos benchmark and results writeup (not done; OpenTelemetry
-   trace per run also still open from the Week 3 plan)
+5. Chaos benchmark and results writeup (in progress: 50-run
+   leader-kill chaos bench measured, see Bench; the 1,000-run
+   headline set and OpenTelemetry trace per run still open)
 
 ## Spend cap
 

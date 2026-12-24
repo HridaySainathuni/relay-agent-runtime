@@ -77,6 +77,20 @@ func (r *RecordedLLM) Calls() int {
 	return r.calls
 }
 
+// TokensFor is the recorded total token count (prompt plus
+// completion) for one step, or 0 if the step has no fixture. The
+// chaos bench multiplies re-calls of already-completed steps by
+// this to report LLM tokens re-spent, per DESIGN.md.
+func (r *RecordedLLM) TokensFor(stepName string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	resp, ok := r.responses[stepName]
+	if !ok {
+		return 0
+	}
+	return resp.PromptTokens + resp.CompletionTokens
+}
+
 // CallsFor is the number of calls made for one step name.
 func (r *RecordedLLM) CallsFor(stepName string) int {
 	r.mu.Lock()

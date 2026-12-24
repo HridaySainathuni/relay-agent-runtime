@@ -14,8 +14,11 @@
 // journaled before the send and an intent with no outcome is
 // reconciled by idempotency key before any re-execution.
 //
-// This is single-node only, like the journal store it sits on: no
-// Raft, no gRPC, no Python SDK yet.
+// The runner sits on the Store interface below, so the same demo
+// run executes against the single-node journal or a Raft-replicated
+// journal node (internal/raftjournal) with no code change. The
+// chaos bench in bench/chaos uses that to kill the Raft leader
+// mid-run and resume the same run on the new leader.
 package demo
 
 import (
@@ -110,6 +113,33 @@ func LLMStepCount() int {
 	return n
 }
 
+// LLMStepNames returns the recorded-LLM step names in order. The
+// chaos bench uses it for token accounting: a step in this list
+// whose LLM_COMPLETED record committed before a crash must not be
+// called again on resume.
+func LLMStepNames() []string {
+	var names []string
+	for _, s := range Steps {
+		if s.kind == stepLLM {
+			names = append(names, s.name)
+		}
+	}
+	return names
+}
+
+// Store is the journal surface the demo runner needs.
+// journal.Store (single node) and raftjournal.Node
+// (Raft-replicated, leader-only writes and replay reads) both
+// implement it.
+type Store interface {
+	StartRun(req journal.StartRunRequest) (journal.AppendResult, error)
+	Append(rec journal.Record) (journal.AppendResult, error)
+	GetRun(runID string) (journal.RunState, error)
+	StepState(runID, stepID string) (journal.StepState, error)
+	AcquireLease(runID, owner string, duration time.Duration) (int64, time.Time, error)
+	ReleaseLease(runID, owner string, token int64) error
+}
+
 // Options controls one Run invocation (one process lifetime).
 type Options struct {
 	// RunID identifies the run. Resuming means calling Run again
@@ -148,7 +178,7 @@ type Result struct {
 }
 
 type runner struct {
-	store *journal.Store
+	store Store
 	llm   *RecordedLLM
 	email EmailSender
 	opts  Options
@@ -163,7 +193,7 @@ type runner struct {
 // Changing Topic or To under the same RunID after steps have
 // journaled is divergence: the recomputed input hash will not match
 // the journal and Run fails without executing further steps.
-func Run(store *journal.Store, llm *RecordedLLM, email EmailSender, opts Options) (Result, error) {
+func Run(store Store, llm *RecordedLLM, email EmailSender, opts Options) (Result, error) {
 	if opts.RunID == "" || opts.Topic == "" || opts.To == "" {
 		return Result{}, fmt.Errorf("demo: run ID, topic, and recipient are required")
 	}
