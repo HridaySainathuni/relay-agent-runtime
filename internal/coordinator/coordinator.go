@@ -23,6 +23,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -34,6 +36,7 @@ import (
 
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/coordinator/relayv1"
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/journal"
+	"github.com/HridaySainathuni/relay-agent-runtime/internal/metrics"
 )
 
 // DefaultLeaseDuration applies when a lease request carries a zero
@@ -69,8 +72,18 @@ type JournalStore interface {
 // store. It is safe for concurrent use; the store serializes writes.
 type Server struct {
 	relayv1.UnimplementedRelayCoordinatorServer
-	store  JournalStore
-	health *health.Server
+	store   JournalStore
+	health  *health.Server
+	metrics *metrics.Metrics
+
+	// mu guards resumePending: runs whose lease was granted as a
+	// resume and that have not committed their first append since
+	// the grant, mapped to the grant time. The first committed
+	// append observes relay_resume_recovery_seconds and clears the
+	// entry. A run that never appends again leaves one entry until
+	// its next lease grant overwrites it.
+	mu            sync.Mutex
+	resumePending map[string]time.Time
 }
 
 // New returns a coordinator server wrapping store.
@@ -79,7 +92,7 @@ func New(store JournalStore) *Server {
 	h.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 	h.SetServingStatus(relayv1.RelayCoordinator_ServiceDesc.ServiceName,
 		grpc_health_v1.HealthCheckResponse_SERVING)
-	return &Server{store: store, health: h}
+	return &Server{store: store, health: h, metrics: metrics.New(), resumePending: map[string]time.Time{}}
 }
 
 // Register registers the coordinator and the standard health service
@@ -88,6 +101,12 @@ func (s *Server) Register(gs *grpc.Server) {
 	relayv1.RegisterRelayCoordinatorServer(gs, s)
 	grpc_health_v1.RegisterHealthServer(gs, s.health)
 }
+
+// MetricsHandler serves the coordinator's Prometheus metrics in
+// text exposition format, for mounting on /metrics. The metrics
+// count coordinator-observed events only; work that talks to a
+// journal store directly is not counted (see internal/metrics).
+func (s *Server) MetricsHandler() http.Handler { return s.metrics.Handler() }
 
 // SetServing flips the health status, for shutdown draining.
 func (s *Server) SetServing(serving bool) {
@@ -107,6 +126,7 @@ func (s *Server) StartRun(ctx context.Context, req *relayv1.StartRunRequest) (*r
 	if req == nil {
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
+	start := time.Now()
 	res, err := s.store.StartRun(journal.StartRunRequest{
 		RunID:               req.GetRunId(),
 		StartIdempotencyKey: req.GetStartIdempotencyKey(),
@@ -117,6 +137,10 @@ func (s *Server) StartRun(ctx context.Context, req *relayv1.StartRunRequest) (*r
 	})
 	if err != nil {
 		return nil, mapError(ctx, err)
+	}
+	s.metrics.Append(journal.KindRunStarted, res.Deduplicated, time.Since(start))
+	if !res.Deduplicated {
+		s.metrics.RunStarted()
 	}
 	state, err := s.store.GetRun(res.Record.RunID)
 	if err != nil {
@@ -139,6 +163,11 @@ func (s *Server) AcquireRunLease(ctx context.Context, req *relayv1.AcquireRunLea
 	if err != nil {
 		return nil, err
 	}
+	// Read the prior holder before the grant so the grant can be
+	// classified as a resume or takeover. If the read fails the
+	// grant below will surface the real error; classification is
+	// skipped rather than guessed.
+	prior, priorErr := s.store.GetRun(req.GetRunId())
 	token, expiresAt, err := s.store.AcquireLease(req.GetRunId(), req.GetOwnerId(), duration)
 	if err != nil {
 		return nil, mapError(ctx, err)
@@ -146,6 +175,20 @@ func (s *Server) AcquireRunLease(ctx context.Context, req *relayv1.AcquireRunLea
 	state, err := s.store.GetRun(req.GetRunId())
 	if err != nil {
 		return nil, mapError(ctx, err)
+	}
+	if priorErr == nil {
+		takeover := prior.FencingToken > 0 && prior.LeaseOwner != "" &&
+			prior.LeaseOwner != req.GetOwnerId()
+		if state.JournalLength > 1 {
+			// The journal holds progress beyond RUN_STARTED, so
+			// this owner resumes by replay.
+			s.metrics.Resume(takeover)
+			s.mu.Lock()
+			s.resumePending[req.GetRunId()] = time.Now()
+			s.mu.Unlock()
+		} else if takeover {
+			s.metrics.LeaseTakeover()
+		}
 	}
 	return &relayv1.AcquireRunLeaseResponse{
 		FencingToken:         token,
@@ -309,7 +352,11 @@ func (s *Server) AppendToolOutcome(ctx context.Context, req *relayv1.AppendToolO
 	if err != nil {
 		return nil, err
 	}
-	return s.append(ctx, req.GetHeader(), journal.KindToolOutcome, req.GetIdempotencyKey(), payload)
+	resp, err := s.append(ctx, req.GetHeader(), journal.KindToolOutcome, req.GetIdempotencyKey(), payload)
+	if err == nil && !resp.GetDeduplicated() && req.GetReconciled() {
+		s.metrics.ReconciledOutcome()
+	}
+	return resp, err
 }
 
 // AppendLLMIntent journals an LLM call intent before the provider
@@ -404,6 +451,7 @@ func (s *Server) append(ctx context.Context, header *relayv1.AppendHeader, kind 
 	if header.GetAttempt() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "header.attempt must not be negative")
 	}
+	start := time.Now()
 	res, err := s.store.Append(journal.Record{
 		RunID:          header.GetRunId(),
 		StepID:         header.GetStepId(),
@@ -420,6 +468,29 @@ func (s *Server) append(ctx context.Context, header *relayv1.AppendHeader, kind 
 	})
 	if err != nil {
 		return nil, mapError(ctx, err)
+	}
+	s.metrics.Append(kind, res.Deduplicated, time.Since(start))
+	if !res.Deduplicated {
+		switch kind {
+		case journal.KindStepCompleted:
+			s.metrics.Step(metrics.StepCompleted)
+		case journal.KindStepFailed:
+			s.metrics.Step(metrics.StepFailed)
+		case journal.KindRunCompleted:
+			s.metrics.RunTerminal(journal.RunStatusCompleted)
+		case journal.KindRunFailed:
+			s.metrics.RunTerminal(journal.RunStatusFailed)
+		case journal.KindRunHalted:
+			s.metrics.RunTerminal(journal.RunStatusHalted)
+		}
+		s.mu.Lock()
+		if grantedAt, ok := s.resumePending[header.GetRunId()]; ok {
+			delete(s.resumePending, header.GetRunId())
+			s.mu.Unlock()
+			s.metrics.ObserveResumeRecovery(time.Since(grantedAt))
+		} else {
+			s.mu.Unlock()
+		}
 	}
 	return &relayv1.AppendResponse{
 		StoredRecord: recordToProto(res.Record),

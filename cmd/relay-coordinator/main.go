@@ -7,6 +7,12 @@
 // Every cluster member is started with the same peer list; a member
 // restarting on its data directory resumes from disk.
 //
+// Prometheus metrics are served at /metrics on -metrics-addr
+// (default 127.0.0.1:9090; empty disables). They count
+// coordinator-observed runs, steps, resumes, duplicate side
+// effects prevented, and resume recovery time; see
+// internal/metrics for the exact definitions.
+//
 // No auth, no TLS. Bind to localhost or a private network only;
 // nothing here is safe to expose on an untrusted network (see
 // DESIGN.md).
@@ -18,6 +24,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -32,17 +39,19 @@ import (
 )
 
 type options struct {
-	addr     string
-	dbPath   string
-	nodeID   string
-	raftAddr string
-	raftData string
-	peers    string
+	addr        string
+	metricsAddr string
+	dbPath      string
+	nodeID      string
+	raftAddr    string
+	raftData    string
+	peers       string
 }
 
 func main() {
 	var opts options
 	flag.StringVar(&opts.addr, "addr", "127.0.0.1:50051", "gRPC listen address")
+	flag.StringVar(&opts.metricsAddr, "metrics-addr", "127.0.0.1:9090", "Prometheus /metrics listen address; empty disables")
 	flag.StringVar(&opts.dbPath, "db", "relay-journal.db", "BoltDB journal path (single-node mode)")
 	flag.StringVar(&opts.nodeID, "node-id", "", "Raft server ID; empty runs a single node without replication")
 	flag.StringVar(&opts.raftAddr, "raft-addr", "", "Raft listen/advertise address, for example node1:7000 (cluster mode)")
@@ -106,11 +115,38 @@ func run(opts options) error {
 	gs := grpc.NewServer()
 	coord.Register(gs)
 
+	var metricsServer *http.Server
+	if opts.metricsAddr != "" {
+		metricsLis, err := net.Listen("tcp", opts.metricsAddr)
+		if err != nil {
+			return fmt.Errorf("listen metrics %s: %w", opts.metricsAddr, err)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", coord.MetricsHandler())
+		metricsServer = &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			if err := metricsServer.Serve(metricsLis); err != nil && err != http.ErrServerClosed {
+				log.Printf("relay-coordinator: metrics server: %v", err)
+			}
+		}()
+		log.Printf("relay-coordinator: serving Prometheus metrics on http://%s/metrics", metricsLis.Addr())
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go func() {
 		<-ctx.Done()
 		coord.SetServing(false)
+		if metricsServer != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+				log.Printf("relay-coordinator: shutdown metrics server: %v", err)
+			}
+		}
 		done := make(chan struct{})
 		go func() {
 			gs.GracefulStop()

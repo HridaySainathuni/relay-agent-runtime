@@ -2,6 +2,39 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-24: Prometheus metrics shape
+
+- Choice: `internal/metrics` holds a private Prometheus registry
+  (client_golang v1.21.0, the version go-job-queue uses) and the
+  coordinator records into it, because the coordinator is the one
+  layer every run, step, lease grant, and append passes through in
+  both single-node and Raft mode. `relay-coordinator` serves the
+  exposition at `/metrics` on `-metrics-addr` (default
+  127.0.0.1:9090, empty disables). Metric names follow DESIGN.md
+  where it names them (`relay_runs_*`, `relay_journal_appends_total`
+  by kind, append latency histogram, `relay_append_deduplicated_total`,
+  `relay_reconciliations_total`, `relay_run_lease_takeovers_total`);
+  `relay_steps_total{outcome}`, `relay_run_resumes_total`, and
+  `relay_duplicate_side_effects_prevented_total{mechanism}` cover
+  the rest of this slice. Every label value is initialised to zero
+  so the exposition is complete before the first event.
+- Definitions: a resume is a lease grant on a run whose journal
+  already holds more than RUN_STARTED. A duplicate side effect
+  prevented is a protocol event that stopped a second execution
+  path (deduplicated tool intent or outcome append, or a
+  reconciled outcome), not proof an effect would have duplicated;
+  the chaos bench effect count stays that proof.
+  `relay_resume_recovery_seconds` runs from the resume lease grant
+  to the first committed append after it. It excludes failure
+  detection and election, so it is not DESIGN.md's headline
+  recovery time and is not named as if it were.
+- Limits: work that talks to a journal store directly (demo
+  runner, chaos harness) is not counted. Counters reset on
+  coordinator restart. SDK-side metrics (LLM replay hits, tokens
+  re-spent, step overhead) and Raft leader changes are not
+  exported yet; OpenTelemetry trace per run is still the open
+  Week 3 mentor item.
+
 ## 2026-12-24: Chaos harness shape (50-run start of the headline set)
 
 - Choice: `bench/chaos` runs the full 20-step demo agent against
