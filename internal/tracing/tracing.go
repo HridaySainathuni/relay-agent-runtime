@@ -24,6 +24,15 @@
 //
 // Deduplicated appends emit no span: a retry must not double-count
 // work in the trace any more than in the journal.
+//
+// Work that talks to a journal store directly (the demo runner)
+// emits its own spans under the same identity rules, using
+// DeriveTraceID, RootSpanID, and RunContext below: a
+// relay.run.lifetime segment per process lifetime, relay.step per
+// step, and relay.llm / relay.tool child spans, replays marked
+// relay.replay. The coordinator path above and the demo path never
+// emit for the same run, because a run goes through one or the
+// other.
 package tracing
 
 import (
@@ -93,6 +102,20 @@ func rootSpanID(runID string) trace.SpanID {
 		id[0] = 1
 	}
 	return id
+}
+
+// RootSpanID returns the run root span's ID as 16 hex characters,
+// the form journal records carry.
+func RootSpanID(runID string) string {
+	return rootSpanID(runID).String()
+}
+
+// RunContext returns a context carrying the run's root as a remote
+// parent, for direct-store runners emitting their own spans. A
+// stored trace ID that is not valid falls back to the derived ID,
+// matching the coordinator's rule.
+func RunContext(ctx context.Context, runID, traceID string) context.Context {
+	return runContext(ctx, runID, traceID)
 }
 
 // runContext builds a remote parent context carrying the run's

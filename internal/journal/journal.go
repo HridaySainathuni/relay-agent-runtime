@@ -498,6 +498,10 @@ type StartRunRequest struct {
 	CodeVersion         string          `json:"code_version,omitempty"`
 	Input               json.RawMessage `json:"input,omitempty"`
 	TraceID             string          `json:"trace_id,omitempty"`
+	// SpanID is the run's OpenTelemetry root span ID, persisted on
+	// RUN_STARTED beside TraceID so a resume parents its spans to
+	// the same root identity. Empty for runs started before tracing.
+	SpanID string `json:"span_id,omitempty"`
 }
 
 // StartRun appends RUN_STARTED for a new run, or returns the stored
@@ -592,6 +596,7 @@ func (s *Store) startRunAt(index uint64, req StartRunRequest, at time.Time) (App
 			InputHash:      inputHash,
 			IdempotencyKey: req.StartIdempotencyKey,
 			TraceID:        req.TraceID,
+			SpanID:         req.SpanID,
 			CreatedAt:      now,
 			Payload:        payload,
 		}
