@@ -2,6 +2,25 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-26: Demo runner spans for direct-store runs
+
+- Choice: the demo runner emits its own spans under the
+  coordinator's identity rules (`DeriveTraceID`, `RootSpanID`,
+  `RunContext` in `internal/tracing`), because it talks to a
+  journal store directly and coordinator append spans never see
+  it. One `relay.run.lifetime` segment per process lifetime,
+  `relay.step` per step, `relay.llm` / `relay.tool` child spans,
+  replays marked `relay.replay=true` with no execution behind
+  them, reconciliation marked `relay.reconciled`. The root span
+  ID is persisted on RUN_STARTED (`StartRunRequest.SpanID`, new;
+  old records lack it). `relay-demo -trace-stdout` wires a
+  synchronous stdout exporter through `tracing.NewProvider`; a
+  nil provider still journals and returns the trace ID.
+- Limits: the chaos harness passes no provider, so it emits no
+  spans yet. A real process death loses the unended lifetime
+  segment. Python SDK spans are still open. Recorded responses
+  only, spend $0.
+
 ## 2026-12-26: OpenTelemetry trace per run from journal appends
 
 - Choice: the coordinator emits spans from the journal appends it

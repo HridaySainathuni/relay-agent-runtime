@@ -19,16 +19,36 @@
 // journal node (internal/raftjournal) with no code change. The
 // chaos bench in bench/chaos uses that to kill the Raft leader
 // mid-run and resume the same run on the new leader.
+//
+// Tracing is one OpenTelemetry trace per run, across restarts,
+// under the same identity rules the coordinator uses
+// (internal/tracing): the trace ID is derived from the run ID and
+// persisted on RUN_STARTED, and a resume reads the stored ID back,
+// so every lifetime's spans share one trace ID. Each lifetime
+// exports a relay.run.lifetime segment span, a relay.step span per
+// step, and a relay.llm or relay.tool child span for LLM and tool
+// steps, replayed steps included with relay.replay=true and no
+// execution behind them. Journal records carry the trace ID and
+// the span ID of the step that wrote them. The coordinator emits
+// its own spans from journal appends for runs that go through it;
+// a demo run talks to the store directly, so these are its spans.
 package demo
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+	"go.opentelemetry.io/otel/trace/noop"
+
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/journal"
+	"github.com/HridaySainathuni/relay-agent-runtime/internal/tracing"
 )
 
 // AgentName is journaled in RUN_STARTED.
@@ -155,11 +175,19 @@ type Options struct {
 	// journaled. Resume must reconcile by idempotency key and must
 	// not send a second email.
 	CrashAfterEmailEffect bool
+	// TracerProvider receives this lifetime's spans. Nil means a
+	// no-op provider: spans are not exported, but the run's trace
+	// ID is still journaled and returned, so a later lifetime with
+	// a provider joins the same trace.
+	TracerProvider trace.TracerProvider
 }
 
 // Result reports what one invocation did.
 type Result struct {
 	RunID string
+	// TraceID is the run's OpenTelemetry trace ID, the same on
+	// every lifetime of the run.
+	TraceID string
 	// Executed lists steps this invocation actually ran.
 	Executed []string
 	// Replayed lists steps whose journaled output was reused
@@ -178,11 +206,14 @@ type Result struct {
 }
 
 type runner struct {
-	store Store
-	llm   *RecordedLLM
-	email EmailSender
-	opts  Options
-	token int64
+	store      Store
+	llm        *RecordedLLM
+	email      EmailSender
+	opts       Options
+	token      int64
+	tracer     trace.Tracer
+	traceID    string
+	rootSpanID string
 }
 
 // Run executes or resumes the demo agent. It is safe to call again
@@ -204,12 +235,19 @@ func Run(store Store, llm *RecordedLLM, email EmailSender, opts Options) (Result
 	if err != nil {
 		return Result{}, err
 	}
+	// Same identity rule as the coordinator: the trace ID is
+	// derived from the run ID and persisted on RUN_STARTED. A
+	// deduplicated start returns the stored record, and its trace
+	// ID is the identity from here on, which is what keeps one
+	// trace per run across restarts.
 	start, err := store.StartRun(journal.StartRunRequest{
 		RunID:               opts.RunID,
 		StartIdempotencyKey: "demo-start:" + opts.RunID,
 		AgentName:           AgentName,
 		CodeVersion:         CodeVersion,
 		Input:               input,
+		TraceID:             tracing.DeriveTraceID(opts.RunID),
+		SpanID:              tracing.RootSpanID(opts.RunID),
 	})
 	if err != nil {
 		return Result{}, err
@@ -217,30 +255,70 @@ func Run(store Store, llm *RecordedLLM, email EmailSender, opts Options) (Result
 	// A deduplicated start returns the stored run; its ID is the
 	// identity from here on.
 	opts.RunID = start.Record.RunID
+	traceID := start.Record.TraceID
+	if !tracing.ValidTraceID(traceID) {
+		// Run started before trace IDs were journaled, or with a
+		// malformed one: derive, matching the coordinator.
+		traceID = tracing.DeriveTraceID(opts.RunID)
+	}
+	rootSpanID := tracing.RootSpanID(opts.RunID)
+	provider := opts.TracerProvider
+	if provider == nil {
+		provider = noop.NewTracerProvider()
+	}
+	tracer := provider.Tracer("github.com/HridaySainathuni/relay-agent-runtime/internal/demo")
+	rootCtx := tracing.RunContext(context.Background(), opts.RunID, traceID)
+	// One relay.run.lifetime segment span per process lifetime,
+	// parented to the run root identity. A real process death
+	// loses this span if it has not ended; step spans that already
+	// ended are exported by a synchronous processor before the
+	// crash point.
+	ctx, runSpan := tracer.Start(rootCtx, "relay.run.lifetime", trace.WithAttributes(
+		attribute.String("relay.run_id", opts.RunID),
+		attribute.String("relay.name", AgentName),
+		attribute.Bool("relay.resumed", start.Deduplicated),
+	))
+	result := Result{RunID: opts.RunID, TraceID: traceID}
+	finish := func(err error) (Result, error) {
+		runSpan.SetAttributes(
+			attribute.Int("relay.steps_executed", len(result.Executed)),
+			attribute.Int("relay.steps_replayed", len(result.Replayed)),
+		)
+		if err != nil {
+			runSpan.RecordError(err)
+			runSpan.SetStatus(codes.Error, err.Error())
+		}
+		runSpan.End()
+		return result, err
+	}
 
 	token, _, err := store.AcquireLease(opts.RunID, leaseOwner, leaseDuration)
 	if err != nil {
-		return Result{}, err
+		return finish(err)
 	}
-	r := &runner{store: store, llm: llm, email: email, opts: opts, token: token}
-	result, err := r.run()
+	r := &runner{
+		store: store, llm: llm, email: email, opts: opts, token: token,
+		tracer: tracer, traceID: traceID, rootSpanID: rootSpanID,
+	}
+	result, err = r.run(ctx)
+	result.TraceID = traceID
 	if err != nil {
 		// Crash or failure: leave the lease in place, as a dead
 		// process would. The next invocation re-acquires as the
 		// same owner and fences this incarnation.
-		return result, err
+		return finish(err)
 	}
 	if err := store.ReleaseLease(opts.RunID, leaseOwner, token); err != nil {
-		return result, err
+		return finish(err)
 	}
-	return result, nil
+	return finish(nil)
 }
 
-func (r *runner) run() (Result, error) {
+func (r *runner) run(ctx context.Context) (Result, error) {
 	result := Result{RunID: r.opts.RunID}
 	prev := r.opts.Topic
 	for i, def := range Steps {
-		output, executed, err := r.runStep(i, def, prev, &result)
+		output, executed, err := r.runStep(ctx, i, def, prev, &result)
 		if err != nil {
 			return result, err
 		}
@@ -263,7 +341,7 @@ func (r *runner) run() (Result, error) {
 	if err != nil {
 		return result, err
 	}
-	if _, err := r.append(journal.Record{
+	if _, err := r.append(ctx, journal.Record{
 		Kind:    journal.KindRunCompleted,
 		Name:    AgentName,
 		Payload: payload,
@@ -278,10 +356,30 @@ func (r *runner) run() (Result, error) {
 	return result, nil
 }
 
-func (r *runner) append(rec journal.Record) (journal.AppendResult, error) {
+// append stamps the record with the run's trace ID and the span ID
+// of the span that wrote it, so a journal record and its span can
+// be joined in either direction.
+func (r *runner) append(ctx context.Context, rec journal.Record) (journal.AppendResult, error) {
 	rec.RunID = r.opts.RunID
 	rec.FencingToken = r.token
+	rec.TraceID = r.traceID
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
+		rec.SpanID = sc.SpanID().String()
+	} else {
+		rec.SpanID = r.rootSpanID
+	}
 	return r.store.Append(rec)
+}
+
+func stepKindName(kind stepKind) string {
+	switch kind {
+	case stepLLM:
+		return "llm"
+	case stepTool:
+		return "tool"
+	default:
+		return "pure"
+	}
 }
 
 // stepInput is the value hashed for divergence checks. It chains the
@@ -302,7 +400,25 @@ func (r *runner) stepInput(def stepDef, prev string) (json.RawMessage, string, e
 	return raw, hash, err
 }
 
-func (r *runner) runStep(ordinal int, def stepDef, prev string, result *Result) (output string, executed bool, err error) {
+func (r *runner) runStep(ctx context.Context, ordinal int, def stepDef, prev string, result *Result) (output string, executed bool, err error) {
+	ctx, span := r.tracer.Start(ctx, "relay.step", trace.WithAttributes(
+		attribute.String("relay.run_id", r.opts.RunID),
+		attribute.String("relay.step_id", fmt.Sprintf("%s:%d", r.opts.RunID, ordinal)),
+		attribute.String("relay.name", def.name),
+		attribute.Int("relay.step_ordinal", ordinal),
+		attribute.String("relay.step_kind", stepKindName(def.kind)),
+	))
+	defer func() {
+		span.SetAttributes(
+			attribute.Bool("relay.replay", err == nil && !executed),
+			attribute.Bool("relay.executed", executed),
+		)
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	stepID := fmt.Sprintf("%s:%d", r.opts.RunID, ordinal)
 	_, inputHash, err := r.stepInput(def, prev)
 	if err != nil {
@@ -322,18 +438,18 @@ func (r *runner) runStep(ordinal int, def stepDef, prev string, result *Result) 
 	}
 	switch def.kind {
 	case stepPure:
-		return r.runPureStep(stepID, def, prev, inputHash, state)
+		return r.runPureStep(ctx, stepID, def, prev, inputHash, state)
 	case stepLLM:
-		return r.runLLMStep(stepID, def, prev, inputHash, state)
+		return r.runLLMStep(ctx, stepID, def, prev, inputHash, state)
 	default:
-		return r.runEmailStep(stepID, def, prev, inputHash, state, result)
+		return r.runEmailStep(ctx, stepID, def, prev, inputHash, state, result)
 	}
 }
 
 // Pure steps journal one STEP_COMPLETED after execution. A crash
 // before that commit re-executes the step on resume, which is safe
 // only because pure steps have no side effects.
-func (r *runner) runPureStep(stepID string, def stepDef, prev, inputHash string, state journal.StepState) (string, bool, error) {
+func (r *runner) runPureStep(ctx context.Context, stepID string, def stepDef, prev, inputHash string, state journal.StepState) (string, bool, error) {
 	if state.State == journal.StateCompleted {
 		output, err := payloadOutput(state.Completed.Payload)
 		return output, false, err
@@ -343,7 +459,7 @@ func (r *runner) runPureStep(stepID string, def stepDef, prev, inputHash string,
 	if err != nil {
 		return "", false, err
 	}
-	if _, err := r.append(journal.Record{
+	if _, err := r.append(ctx, journal.Record{
 		Kind:      journal.KindStepCompleted,
 		StepID:    stepID,
 		Name:      def.name,
@@ -361,14 +477,29 @@ func (r *runner) runPureStep(stepID string, def stepDef, prev, inputHash string,
 // transport call and no tokens re-spent. An intent with no
 // completion is re-sent under the same idempotency key; with the
 // recorded transport that returns the same fixture response.
-func (r *runner) runLLMStep(stepID string, def stepDef, prev, inputHash string, state journal.StepState) (string, bool, error) {
-	if state.State == journal.StateOutcomeRecorded {
+func (r *runner) runLLMStep(ctx context.Context, stepID string, def stepDef, prev, inputHash string, state journal.StepState) (output string, executed bool, err error) {
+	replay := state.State == journal.StateOutcomeRecorded
+	ctx, span := r.tracer.Start(ctx, "relay.llm", trace.WithAttributes(
+		attribute.String("relay.name", def.name),
+		attribute.Bool("relay.replay", replay),
+		attribute.Bool("relay.reconciled", state.State == journal.StateIntentPending),
+	))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
+	if replay {
 		var payload struct {
 			Content string `json:"content"`
+			Model   string `json:"model"`
 		}
 		if err := json.Unmarshal(state.Outcome.Payload, &payload); err != nil {
 			return "", false, err
 		}
+		span.SetAttributes(attribute.String("relay.llm_model", payload.Model))
 		return payload.Content, false, nil
 	}
 	key := journal.DeriveIdempotencyKey(r.opts.RunID, stepID+"/llm/0", "llm:"+def.name, 0)
@@ -391,7 +522,7 @@ func (r *runner) runLLMStep(stepID string, def stepDef, prev, inputHash string, 
 		if err != nil {
 			return "", false, err
 		}
-		if _, err := r.append(journal.Record{
+		if _, err := r.append(ctx, journal.Record{
 			Kind:           journal.KindLLMIntent,
 			StepID:         stepID,
 			Name:           def.name,
@@ -406,6 +537,11 @@ func (r *runner) runLLMStep(stepID string, def stepDef, prev, inputHash string, 
 	if err != nil {
 		return "", false, err
 	}
+	span.SetAttributes(
+		attribute.String("relay.llm_model", resp.Model),
+		attribute.Int("relay.llm_prompt_tokens", resp.PromptTokens),
+		attribute.Int("relay.llm_completion_tokens", resp.CompletionTokens),
+	)
 	payload, err := json.Marshal(map[string]any{
 		"content":             resp.Content,
 		"model":               resp.Model,
@@ -420,7 +556,7 @@ func (r *runner) runLLMStep(stepID string, def stepDef, prev, inputHash string, 
 	if err != nil {
 		return "", false, err
 	}
-	if _, err := r.append(journal.Record{
+	if _, err := r.append(ctx, journal.Record{
 		Kind:           journal.KindLLMCompleted,
 		StepID:         stepID,
 		Name:           def.name,
@@ -444,7 +580,20 @@ func (r *runner) runLLMStep(stepID string, def stepDef, prev, inputHash string, 
 //     not-found means execute with the same key.
 //   - not started: no intent proves no send happened, because the
 //     send never runs before the intent commit is acknowledged.
-func (r *runner) runEmailStep(stepID string, def stepDef, prev, inputHash string, state journal.StepState, result *Result) (string, bool, error) {
+func (r *runner) runEmailStep(ctx context.Context, stepID string, def stepDef, prev, inputHash string, state journal.StepState, result *Result) (output string, executed bool, err error) {
+	replay := state.State == journal.StateOutcomeRecorded
+	ctx, span := r.tracer.Start(ctx, "relay.tool", trace.WithAttributes(
+		attribute.String("relay.name", def.name),
+		attribute.String("relay.tool_name", def.name),
+		attribute.Bool("relay.replay", replay),
+	))
+	defer func() {
+		if err != nil {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
+		span.End()
+	}()
 	msg := EmailMessage{
 		To:      r.opts.To,
 		Subject: "Relay demo research report: " + r.opts.Topic,
@@ -462,6 +611,7 @@ func (r *runner) runEmailStep(stepID string, def stepDef, prev, inputHash string
 	}
 
 	reconciled := false
+	span.SetAttributes(attribute.Bool("relay.reconciled", state.State == journal.StateIntentPending))
 	if state.State == journal.StateIntentPending {
 		receipt, found, err := r.email.Lookup(key)
 		if err != nil {
@@ -469,7 +619,7 @@ func (r *runner) runEmailStep(stepID string, def stepDef, prev, inputHash string
 		}
 		if found {
 			result.Reconciled = true
-			if err := r.appendEmailOutcome(stepID, def, inputHash, key, receipt, true); err != nil {
+			if err := r.appendEmailOutcome(ctx, stepID, def, inputHash, key, receipt, true); err != nil {
 				return "", false, err
 			}
 			result.Email = &receipt
@@ -488,7 +638,7 @@ func (r *runner) runEmailStep(stepID string, def stepDef, prev, inputHash string
 		if err != nil {
 			return "", false, err
 		}
-		if _, err := r.append(journal.Record{
+		if _, err := r.append(ctx, journal.Record{
 			Kind:           journal.KindToolIntent,
 			StepID:         stepID,
 			Name:           def.name,
@@ -509,14 +659,14 @@ func (r *runner) runEmailStep(stepID string, def stepDef, prev, inputHash string
 		// the crash window reconciliation exists for.
 		return "", false, fmt.Errorf("%w after email effect, before TOOL_OUTCOME", ErrSimulatedCrash)
 	}
-	if err := r.appendEmailOutcome(stepID, def, inputHash, key, receipt, reconciled); err != nil {
+	if err := r.appendEmailOutcome(ctx, stepID, def, inputHash, key, receipt, reconciled); err != nil {
 		return "", false, err
 	}
 	result.Email = &receipt
 	return emailOutput(receipt), true, nil
 }
 
-func (r *runner) appendEmailOutcome(stepID string, def stepDef, inputHash, key string, receipt EmailReceipt, reconciled bool) error {
+func (r *runner) appendEmailOutcome(ctx context.Context, stepID string, def stepDef, inputHash, key string, receipt EmailReceipt, reconciled bool) error {
 	payload, err := json.Marshal(map[string]any{
 		"status":     journal.OutcomeSucceeded,
 		"result":     receipt,
@@ -525,7 +675,7 @@ func (r *runner) appendEmailOutcome(stepID string, def stepDef, inputHash, key s
 	if err != nil {
 		return err
 	}
-	_, err = r.append(journal.Record{
+	_, err = r.append(ctx, journal.Record{
 		Kind:           journal.KindToolOutcome,
 		StepID:         stepID,
 		Name:           def.name,

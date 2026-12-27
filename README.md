@@ -331,10 +331,23 @@ service name, default `relay-coordinator`):
 OTEL_TRACES_EXPORTER=stdout go run ./cmd/relay-coordinator
 ```
 
-Limits: spans are coordinator-observed journal appends, so work
-that talks to a journal store directly (demo, chaos harness) emits
-none, and a span still open when the process dies is not exported;
-the resumed outcome span covers that gap in the trace.
+The demo runner talks to a journal store directly, so it emits its
+own spans under the same identity rules: a `relay.run.lifetime`
+segment per process lifetime, `relay.step` per step, and
+`relay.llm` / `relay.tool` child spans, with replayed steps marked
+`relay.replay=true` and a reconciled email intent marked
+`relay.reconciled`. Journal records carry the trace ID and the
+writing span's ID. `relay-demo -trace-stdout` prints the spans as
+JSON and every invocation prints the run trace ID. In-memory
+exporter tests in `internal/demo/tracing_test.go` prove the same
+trace ID after a crash and resume, including the email
+reconciliation window. The chaos harness runs the demo runner
+without a tracer provider, so it emits no spans today.
+
+Limits: a span still open when the process dies is not exported;
+the resumed outcome span covers that gap in the coordinator trace,
+and synchronous export in the demo keeps ended step spans. The
+Python SDK exports no spans yet.
 
 ## Spend cap
 
