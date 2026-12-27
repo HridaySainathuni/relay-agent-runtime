@@ -37,6 +37,9 @@ import (
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/coordinator/relayv1"
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/journal"
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/metrics"
+	"github.com/HridaySainathuni/relay-agent-runtime/internal/tracing"
+
+	"go.opentelemetry.io/otel/trace"
 )
 
 // DefaultLeaseDuration applies when a lease request carries a zero
@@ -75,6 +78,14 @@ type Server struct {
 	store   JournalStore
 	health  *health.Server
 	metrics *metrics.Metrics
+	tracer  *tracing.Tracer
+
+	// traceMu guards traceIDs: run ID to the trace ID persisted in
+	// its RUN_STARTED record, cached after first lookup. A fresh
+	// server after a restart repopulates it from the journal, which
+	// is what keeps a resumed run in its original trace.
+	traceMu  sync.Mutex
+	traceIDs map[string]string
 
 	// mu guards resumePending: runs whose lease was granted as a
 	// resume and that have not committed their first append since
@@ -92,7 +103,44 @@ func New(store JournalStore) *Server {
 	h.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
 	h.SetServingStatus(relayv1.RelayCoordinator_ServiceDesc.ServiceName,
 		grpc_health_v1.HealthCheckResponse_SERVING)
-	return &Server{store: store, health: h, metrics: metrics.New(), resumePending: map[string]time.Time{}}
+	return &Server{
+		store: store, health: h, metrics: metrics.New(),
+		tracer: tracing.New(nil), resumePending: map[string]time.Time{},
+		traceIDs: map[string]string{},
+	}
+}
+
+// NewWithTracerProvider is New with spans emitted through tp
+// instead of the global provider. Tests pass an in-memory exporter
+// provider; relay-coordinator installs the configured exporter as
+// the global provider and uses New.
+func NewWithTracerProvider(store JournalStore, tp trace.TracerProvider) *Server {
+	s := New(store)
+	s.tracer = tracing.New(tp)
+	return s
+}
+
+// traceIDFor returns the run's persisted trace ID, reading
+// RUN_STARTED from the journal on first use in this process. An
+// empty result (lookup failed, or a run started before trace IDs
+// were persisted) falls back to the deterministic derivation in
+// the tracing package.
+func (s *Server) traceIDFor(runID string) string {
+	s.traceMu.Lock()
+	id, ok := s.traceIDs[runID]
+	s.traceMu.Unlock()
+	if ok {
+		return id
+	}
+	records, _, err := s.store.GetJournal(runID, -1, 1)
+	if err != nil || len(records) == 0 {
+		return ""
+	}
+	id = records[0].TraceID
+	s.traceMu.Lock()
+	s.traceIDs[runID] = id
+	s.traceMu.Unlock()
+	return id
 }
 
 // Register registers the coordinator and the standard health service
@@ -127,18 +175,30 @@ func (s *Server) StartRun(ctx context.Context, req *relayv1.StartRunRequest) (*r
 		return nil, status.Error(codes.InvalidArgument, "request is required")
 	}
 	start := time.Now()
+	traceID := req.GetTraceId()
+	if !tracing.ValidTraceID(traceID) {
+		// Persist a derived ID so every later append, in any
+		// process lifetime, joins this run's one trace.
+		traceID = tracing.DeriveTraceID(req.GetRunId())
+	}
 	res, err := s.store.StartRun(journal.StartRunRequest{
 		RunID:               req.GetRunId(),
 		StartIdempotencyKey: req.GetStartIdempotencyKey(),
 		AgentName:           req.GetAgentName(),
 		CodeVersion:         req.GetCodeVersion(),
 		Input:               json.RawMessage(req.GetInputJson()),
-		TraceID:             req.GetTraceId(),
+		TraceID:             traceID,
 	})
 	if err != nil {
 		return nil, mapError(ctx, err)
 	}
 	s.metrics.Append(journal.KindRunStarted, res.Deduplicated, time.Since(start))
+	// The stored record's trace ID wins: on a deduplicated retry it
+	// is the original run's ID, which may differ from this request.
+	s.traceMu.Lock()
+	s.traceIDs[res.Record.RunID] = res.Record.TraceID
+	s.traceMu.Unlock()
+	s.tracer.RecordAppend(ctx, res.Record, res.Record.TraceID, res.Deduplicated)
 	if !res.Deduplicated {
 		s.metrics.RunStarted()
 	}
@@ -452,6 +512,10 @@ func (s *Server) append(ctx context.Context, header *relayv1.AppendHeader, kind 
 		return nil, status.Error(codes.InvalidArgument, "header.attempt must not be negative")
 	}
 	start := time.Now()
+	traceID := header.GetTraceId()
+	if !tracing.ValidTraceID(traceID) {
+		traceID = s.traceIDFor(header.GetRunId())
+	}
 	res, err := s.store.Append(journal.Record{
 		RunID:          header.GetRunId(),
 		StepID:         header.GetStepId(),
@@ -462,7 +526,7 @@ func (s *Server) append(ctx context.Context, header *relayv1.AppendHeader, kind 
 		InputHash:      header.GetInputHash(),
 		IdempotencyKey: idempotencyKey,
 		FencingToken:   header.GetFencingToken(),
-		TraceID:        header.GetTraceId(),
+		TraceID:        traceID,
 		SpanID:         header.GetSpanId(),
 		Payload:        payload,
 	})
@@ -470,6 +534,7 @@ func (s *Server) append(ctx context.Context, header *relayv1.AppendHeader, kind 
 		return nil, mapError(ctx, err)
 	}
 	s.metrics.Append(kind, res.Deduplicated, time.Since(start))
+	s.tracer.RecordAppend(ctx, res.Record, traceID, res.Deduplicated)
 	if !res.Deduplicated {
 		switch kind {
 		case journal.KindStepCompleted:

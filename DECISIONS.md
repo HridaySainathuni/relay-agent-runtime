@@ -2,6 +2,32 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-26: OpenTelemetry trace per run from journal appends
+
+- Choice: the coordinator emits spans from the journal appends it
+  observes (`internal/tracing`), instead of SDK-side span creation.
+  The trace ID persists in `RUN_STARTED` (client-supplied when
+  valid, otherwise SHA-256-derived from the run ID) and later
+  appends read it back from the journal, so a resumed run joins its
+  original trace after any restart. The root span ID is derived
+  from the run ID via a custom ID generator, so children parent to
+  the same root across lifetimes.
+- Span shape: `relay.run` marker at start, `relay.step` per step
+  record, `relay.tool` and `relay.llm` from intent to outcome, an
+  outcome with no open intent marked `relay.resumed`,
+  `relay.run.terminal` at the end. Deduplicated retries emit
+  nothing. Arguments, results, and responses are never attributes.
+- Exporter config follows OTel env conventions:
+  `OTEL_TRACES_EXPORTER` none/stdout/otlp (default none, endpoint
+  alone selects otlp), `OTEL_EXPORTER_OTLP_ENDPOINT`,
+  `OTEL_SERVICE_NAME`. Always-sample: a run trace with holes is
+  worse than export cost at this span volume. Pinned
+  go.opentelemetry.io/otel v1.34.0, the line that builds on the
+  repo Go 1.23 floor.
+- Limits: direct-store work (demo, chaos harness) emits no spans;
+  an intent span open at process death is not exported, covered by
+  the resumed outcome span; no SDK-side spans yet.
+
 ## 2026-12-24: Prometheus metrics shape
 
 - Choice: `internal/metrics` holds a private Prometheus registry
