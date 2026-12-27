@@ -7,6 +7,11 @@
 // Every cluster member is started with the same peer list; a member
 // restarting on its data directory resumes from disk.
 //
+// OpenTelemetry spans (one trace per run, across restarts) export
+// when OTEL_TRACES_EXPORTER is stdout or otlp, or when
+// OTEL_EXPORTER_OTLP_ENDPOINT is set; OTEL_SERVICE_NAME overrides
+// the service name. Default is no exporter, spans are no-ops.
+//
 // Prometheus metrics are served at /metrics on -metrics-addr
 // (default 127.0.0.1:9090; empty disables). They count
 // coordinator-observed runs, steps, resumes, duplicate side
@@ -36,6 +41,7 @@ import (
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/coordinator"
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/journal"
 	"github.com/HridaySainathuni/relay-agent-runtime/internal/raftjournal"
+	"github.com/HridaySainathuni/relay-agent-runtime/internal/tracing"
 )
 
 type options struct {
@@ -65,6 +71,16 @@ func main() {
 }
 
 func run(opts options) error {
+	shutdownTracing, err := tracing.Setup(context.Background())
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := shutdownTracing(context.Background()); err != nil {
+			log.Printf("relay-coordinator: shutdown tracing: %v", err)
+		}
+	}()
+
 	peers, err := parseClusterFlags(opts.nodeID, opts.raftAddr, opts.peers)
 	if err != nil {
 		return err

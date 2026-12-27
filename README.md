@@ -209,8 +209,8 @@ journal replicates through a Raft cluster.
   `internal/raftjournal`).
 - gRPC between the SDK and the coordinator (implemented,
   `relay.v1`).
-- OpenTelemetry: one trace per run, across restarts (planned;
-  trace IDs already ride in journal records).
+- OpenTelemetry: one trace per run, across restarts (implemented,
+  `internal/tracing`; see Tracing below).
 - Prometheus metrics from the coordinator at `/metrics`
   (implemented, `internal/metrics`; see Metrics below). Docker
   Compose for a 3-node cluster and toxiproxy for network faults in
@@ -306,7 +306,35 @@ changes are not exported yet.
    with exactly one mock effect, recovery bench in `bench/`)
 5. Chaos benchmark and results writeup (in progress: 50-run
    leader-kill chaos bench measured, see Bench; the 1,000-run
-   headline set and OpenTelemetry trace per run still open)
+   headline set still open; OpenTelemetry trace per run landed)
+
+## Tracing
+
+The coordinator emits OpenTelemetry spans, one trace per run across
+restarts. The trace ID is persisted in the journal `RUN_STARTED`
+record (client-supplied when valid, otherwise derived from the run
+ID), and every later append reads it back from the journal, so a
+resumed run keeps emitting into its original trace. Spans:
+`relay.run` at start, `relay.step` per completed or failed step,
+`relay.tool` from tool intent to outcome, `relay.llm` from LLM
+intent to completion, and `relay.run.terminal` at the end. An
+outcome whose intent committed before a crash emits its span marked
+`relay.resumed`. Arguments, results, and responses never become
+span attributes.
+
+Export is off by default. Set `OTEL_TRACES_EXPORTER=stdout` for
+local debugging, or `OTEL_EXPORTER_OTLP_ENDPOINT=http://host:4318`
+for an OTLP/HTTP collector (`OTEL_SERVICE_NAME` overrides the
+service name, default `relay-coordinator`):
+
+```sh
+OTEL_TRACES_EXPORTER=stdout go run ./cmd/relay-coordinator
+```
+
+Limits: spans are coordinator-observed journal appends, so work
+that talks to a journal store directly (demo, chaos harness) emits
+none, and a span still open when the process dies is not exported;
+the resumed outcome span covers that gap in the trace.
 
 ## Spend cap
 
