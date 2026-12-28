@@ -29,13 +29,13 @@
 // localhost, the kill is a Raft shutdown, not SIGKILL of a
 // coordinator process under Docker Compose, and the agent stops
 // at the kill point instead of surviving it and retrying. This is
-// the 50-run start of the headline set, not the 1,000-run
-// benchmark. Recorded LLM responses and a mock email tool keep
-// provider spend at $0, inside the $5 cap.
+// the 200-run stage of the headline set, not the 1,000-run
+// benchmark and not a SIGKILL set. Recorded LLM responses and a
+// mock email tool keep provider spend at $0, inside the $5 cap.
 //
 // Usage:
 //
-//	go run ./bench/chaos -runs 50 -seed 20261224 -out bench/results-chaos-50.json
+//	go run ./bench/chaos -runs 200 -seed 20261224 -out bench/results-chaos-200.json
 package main
 
 import (
@@ -492,7 +492,7 @@ func runBench(runs int, seed int64) (*report, error) {
 }
 
 func main() {
-	runs := flag.Int("runs", 50, "chaos runs")
+	runs := flag.Int("runs", 200, "chaos runs")
 	seed := flag.Int64("seed", 20261224, "kill-point random seed, recorded in the results")
 	out := flag.String("out", "", "write raw JSON results to this path")
 	gitSHA := flag.String("git-sha", "unknown", "git SHA recorded in the results")
