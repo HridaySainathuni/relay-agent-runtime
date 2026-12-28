@@ -2,6 +2,21 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2026-12-28: Chaos bench scaled to 200 runs, same seed
+
+- Choice: `bench/chaos.sh` now defaults to 200 runs (was 50) with
+  the same seed 20261224, so the first 50 kill points match the
+  committed 50-run set exactly and the new set extends it.
+  Raw results in `bench/results-chaos-200.json`: 0 duplicate
+  effects, 100% completion, 0 tokens re-spent, 55 email-window
+  kills all reconciled, recovery p50 1680.0 ms p99 2828.9 ms.
+- Limits: still in-process nodes and a Raft shutdown kill, not
+  SIGKILL of a real process. This is 200 of the 1,000 headline
+  runs and none of the 200+ real-kill runs. Recovery p99 still
+  misses the 2 second target at the default 1 second election
+  timeout; tuning is still open. Recorded responses only,
+  spend $0.
+
 ## 2026-12-26: Demo runner spans for direct-store runs
 
 - Choice: the demo runner emits its own spans under the

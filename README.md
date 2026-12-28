@@ -54,7 +54,7 @@ a local file journal client with the same semantics for offline
 and embedded use. No auth or TLS yet, so do not expose the
 coordinator on an untrusted network. The headline numbers below
 are still targets, not results; the measured results so far are
-the leader-kill recovery bench and the 50-run chaos bench
+the leader-kill recovery bench and the 200-run chaos bench
 described under Bench.
 
 ## Demo
@@ -218,8 +218,9 @@ journal replicates through a Raft cluster.
 - Demo agent: a 20-step research task ending in a mock email send
   (implemented in `internal/demo`). The chaos harness in
   `bench/chaos` kills the Raft leader at a seeded random step and
-  the run resumes on the new leader (50 runs measured; the
-  1,000-run headline set under Docker Compose is still planned).
+  the run resumes on the new leader (200 runs measured; the
+  1,000-run headline set and its 200+ SIGKILL runs under Docker
+  Compose are still planned).
 
 ## Targets (not results yet)
 
@@ -235,23 +236,35 @@ Measurement scripts and raw results live in `bench/`.
 
 ## Bench
 
-Chaos leader-kill, 50 full demo runs on a 3-node Raft journal
+Chaos leader-kill, 200 full demo runs on a 3-node Raft journal
 cluster (`bench/chaos.sh`, seed 20261224, raw results in
-`bench/results-chaos-50.json`): the leader is killed after a
-seeded random step commits (36 runs, 19 of 20 steps hit) or after
-the mock email effect and before its outcome commits (14 runs,
-all reconciled by idempotency key on resume). Measured: 0
-duplicate side effects, 100% completion, 0 LLM tokens re-spent,
-recovery p50 1698.8 ms and p99 2736.6 ms (kill issued to first
-append the new leader commits and acknowledges). The p99 is above
-the 2 second target below; election dominates (p50 1689.2 ms,
-p99 2725.9 ms) at the hashicorp/raft default 1 second election
+`bench/results-chaos-200.json`): the leader is killed after a
+seeded random step commits (145 runs, all 20 steps hit) or after
+the mock email effect and before its outcome commits (55 runs,
+all reconciled by idempotency key on resume). The same seed as
+the earlier 50-run set (`bench/results-chaos-50.json`), so the
+first 50 kill points match it exactly. Measured: 0 duplicate
+side effects, 100% completion, 0 LLM tokens re-spent, recovery
+p50 1680.0 ms and p99 2828.9 ms (kill issued to first append the
+new leader commits and acknowledges). The p99 is above the
+2 second target; election dominates (p50 1670.1 ms, p99
+2823.8 ms) at the hashicorp/raft default 1 second election
 timeout, and tuning that is still open. Honest limits: nodes run
 in one process over TCP localhost, the kill is a Raft shutdown
-rather than SIGKILL under Docker Compose, and the agent stops at
-the kill point instead of surviving it, so this is the start of
-the headline set, not the 1,000-run result. Targets above stay
-labelled as targets until that set runs.
+rather than SIGKILL of a real process under Docker Compose, and
+the agent stops at the kill point instead of surviving it, so
+this is 200 of the 1,000 headline runs and none of the 200+
+real-kill runs yet. Targets above stay labelled as targets
+until that set runs.
+
+| Target (1,000 chaos runs) | Measured so far | Script and raw file |
+| --- | --- | --- |
+| 0 duplicate side effects | 0 over 200 runs | `bench/chaos.sh`, `bench/results-chaos-200.json` |
+| 100% of runs complete | 100% (200 of 200) | `bench/chaos.sh`, `bench/results-chaos-200.json` |
+| Recovery p99 under 2 seconds | p50 1680.0 ms, p99 2828.9 ms (miss) | `bench/chaos.sh`, `bench/results-chaos-200.json` |
+| 0 LLM tokens re-spent on resume | 0 | `bench/chaos.sh`, `bench/results-chaos-200.json` |
+| Step overhead under 5 ms p50 | Not measured yet | No script yet |
+| 200+ runs with SIGKILL of a real process | 0; kills are in-process Raft shutdowns | No script yet |
 
 Leader-kill recovery, 20 runs on a 3-node Raft journal cluster
 (`bench/raft-recovery.sh`, raw results in
@@ -304,9 +317,10 @@ changes are not exported yet.
    `milestone-3-raft-journal`: leader-only writes and replay reads,
    follower catch-up by log and by FSM snapshot, leader-kill resume
    with exactly one mock effect, recovery bench in `bench/`)
-5. Chaos benchmark and results writeup (in progress: 50-run
+5. Chaos benchmark and results writeup (in progress: 200-run
    leader-kill chaos bench measured, see Bench; the 1,000-run
-   headline set still open; OpenTelemetry trace per run landed)
+   headline set and 200+ SIGKILL runs still open; OpenTelemetry
+   trace per run landed)
 
 ## Tracing
 
