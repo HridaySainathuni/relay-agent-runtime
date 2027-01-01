@@ -2,6 +2,40 @@
 
 A log of design decisions for Relay. Newest first.
 
+## 2027-01-01: Docker Compose 3-node cluster shape
+
+- Choice: `docker-compose.yml` runs three coordinator services
+  (`node1`, `node2`, `node3`) from one multi-stage `Dockerfile`
+  (static Go binary on Alpine, non-root user), each with the same
+  static peer list, its own named volume at `/data` for the Raft
+  log and journal, gRPC and `/metrics` published on 127.0.0.1
+  only (50051-50053 and 9091-9093), and the Raft port 7000 kept
+  on the Compose network. Same shape as go-job-queue's Compose
+  cluster, adapted to the coordinator's flags: containers bind
+  `0.0.0.0` inside the network while the host side stays
+  localhost, because there is no auth or TLS in v1.
+- No restart policy, deliberately: `docker compose kill <leader>`
+  (SIGKILL) must leave the node dead until it is started again on
+  its volume, so the leader-kill demo and the planned SIGKILL
+  chaos runs observe a real election instead of an instant
+  restart. The healthcheck probes `/metrics`; healthy means the
+  process serves HTTP, not that it leads.
+- Tracing environment passes through per node with
+  `OTEL_SERVICE_NAME=relay-coordinator-node<N>`. The
+  `OTEL_TRACES_EXPORTER` default stays empty, not `none`, because
+  an explicit `none` would override the endpoint-alone-selects-otlp
+  rule in `internal/tracing`; a test pins that.
+- Verification: `deploy/validate-compose.sh` structural checks
+  plus `docker compose config -q` when Docker exists, and
+  `deploy/compose_test.go` pinning peers, ports, volumes, and env
+  in CI. Docker is unavailable in the development VM, so the
+  cluster has not run end to end under Compose; instead the same
+  flags ran as three local OS processes (leader write, follower
+  UNAVAILABLE with hint, SIGKILL the leader, new leader elected,
+  killed node rejoined on its data directory, `/metrics` on all
+  three). The 200+ SIGKILL chaos runs and toxiproxy partitions
+  remain open; no Compose number is claimed.
+
 ## 2026-12-28: Chaos bench scaled to 200 runs, same seed
 
 - Choice: `bench/chaos.sh` now defaults to 200 runs (was 50) with
