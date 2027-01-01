@@ -1,0 +1,84 @@
+# 3-node Relay coordinator cluster: Raft-replicated journal.
+#
+# Each service runs cmd/relay-coordinator in cluster mode with the
+# same static peer list, its own Raft data volume, gRPC on 50051 and
+# Prometheus /metrics on 9090 inside the Compose network. Host ports
+# bind to 127.0.0.1 only (node1/2/3 gRPC 50051/50052/50053, metrics
+# 9091/9092/9093) because there is no auth or TLS in v1; the Raft
+# port 7000 is never published. Writes and replay reads go to the
+# leader only; a follower answers UNAVAILABLE with the leader hint.
+#
+# Validate the wiring without starting anything:
+#   sh deploy/validate-compose.sh
+# Start it:
+#   docker compose up --build
+# Kill the leader (SIGKILL) and watch the other two elect a new one:
+#   docker compose kill node1        # whichever node is leader
+# Bring it back on its volume:
+#   docker compose up -d node1
+# There is deliberately no restart policy: a killed node stays dead
+# until you start it, which is what the leader-kill demo and the
+# planned SIGKILL chaos runs need to observe.
+#
+# Tracing is off by default. Export one trace per run to a collector
+# with, for example:
+#   OTEL_EXPORTER_OTLP_ENDPOINT=http://host.docker.internal:4318 \
+#     docker compose up --build
+# or OTEL_TRACES_EXPORTER=stdout to print spans to each node's logs.
+
+x-node: &node
+  build: .
+  healthcheck:
+    # /metrics answering proves the process serves HTTP; it does not
+    # prove leadership. Followers are healthy too.
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/metrics"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+
+x-peers: &peers "node1=node1:7000,node2=node2:7000,node3=node3:7000"
+
+services:
+  node1:
+    <<: *node
+    environment:
+      OTEL_TRACES_EXPORTER: "${OTEL_TRACES_EXPORTER:-}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+      OTEL_SERVICE_NAME: "relay-coordinator-node1"
+    command: ["-addr", "0.0.0.0:50051", "-metrics-addr", "0.0.0.0:9090", "-node-id", "node1", "-raft-addr", "node1:7000", "-raft-data", "/data", "-peers", *peers]
+    ports:
+      - "127.0.0.1:50051:50051"
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - node1-data:/data
+
+  node2:
+    <<: *node
+    environment:
+      OTEL_TRACES_EXPORTER: "${OTEL_TRACES_EXPORTER:-}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+      OTEL_SERVICE_NAME: "relay-coordinator-node2"
+    command: ["-addr", "0.0.0.0:50051", "-metrics-addr", "0.0.0.0:9090", "-node-id", "node2", "-raft-addr", "node2:7000", "-raft-data", "/data", "-peers", *peers]
+    ports:
+      - "127.0.0.1:50052:50051"
+      - "127.0.0.1:9092:9090"
+    volumes:
+      - node2-data:/data
+
+  node3:
+    <<: *node
+    environment:
+      OTEL_TRACES_EXPORTER: "${OTEL_TRACES_EXPORTER:-}"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "${OTEL_EXPORTER_OTLP_ENDPOINT:-}"
+      OTEL_SERVICE_NAME: "relay-coordinator-node3"
+    command: ["-addr", "0.0.0.0:50051", "-metrics-addr", "0.0.0.0:9090", "-node-id", "node3", "-raft-addr", "node3:7000", "-raft-data", "/data", "-peers", *peers]
+    ports:
+      - "127.0.0.1:50053:50051"
+      - "127.0.0.1:9093:9090"
+    volumes:
+      - node3-data:/data
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:
