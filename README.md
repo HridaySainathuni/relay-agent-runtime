@@ -57,6 +57,75 @@ are still targets, not results; the measured results so far are
 the leader-kill recovery bench and the 200-run chaos bench
 described under Bench.
 
+## Run the 3-node cluster (Docker Compose)
+
+`docker-compose.yml` runs three coordinator nodes (`node1`,
+`node2`, `node3`) with the Raft-replicated journal: the same
+static peer list on every node, one named data volume per node
+(`node1-data`, `node2-data`, `node3-data` mounted at `/data`),
+gRPC and Prometheus `/metrics` published on localhost only, and
+the Raft port kept on the Compose network.
+
+| Node | gRPC (host) | Metrics (host) |
+| --- | --- | --- |
+| node1 | 127.0.0.1:50051 | http://127.0.0.1:9091/metrics |
+| node2 | 127.0.0.1:50052 | http://127.0.0.1:9092/metrics |
+| node3 | 127.0.0.1:50053 | http://127.0.0.1:9093/metrics |
+
+Validate the wiring without starting anything, then start it:
+
+```sh
+sh deploy/validate-compose.sh
+docker compose up --build
+```
+
+Writes and replay reads go to the leader only; a follower answers
+UNAVAILABLE with the leader hint, so point the SDK at the leader
+or handle the hint. Find the leader in the logs, kill it with
+SIGKILL, and watch the other two elect a new leader:
+
+```sh
+docker compose logs | grep "entering leader state"
+docker compose kill node1   # whichever node is leader
+docker compose logs -f node2 node3
+curl -s http://127.0.0.1:9092/metrics | head
+```
+
+There is deliberately no restart policy: a killed node stays dead
+until you start it again on its volume, which is what a
+leader-kill demo needs to observe. Bring it back and it rejoins
+as a follower and catches up from the Raft log:
+
+```sh
+docker compose up -d node1
+docker compose down         # stop, keep the volumes
+docker compose down -v      # stop and delete the journal volumes
+```
+
+Tracing is off by default. `OTEL_EXPORTER_OTLP_ENDPOINT` alone
+selects the OTLP exporter (each node reports its own
+`OTEL_SERVICE_NAME`, `relay-coordinator-node1` and so on), or set
+`OTEL_TRACES_EXPORTER=stdout` to print spans to the node logs:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://host.docker.internal:4318 \
+  docker compose up --build
+```
+
+The healthcheck probes `/metrics`, so healthy means the process
+serves HTTP, not that it is the leader; followers are healthy too.
+No auth or TLS yet, which is why the published ports bind to
+127.0.0.1 only. Honest limit: this cluster has not been run end
+to end under Docker yet, because the development VM has no
+Docker. What has run: `deploy/validate-compose.sh` structural
+checks, the `deploy` Go tests that pin the wiring, and a local
+smoke of the same coordinator flags as three OS processes on
+localhost ports, where the leader took a write, followers
+answered UNAVAILABLE with the leader hint, SIGKILLing the leader
+elected a new one, and the killed node rejoined on its data
+directory. The 200+ SIGKILL chaos runs under Compose are still
+planned, not measured.
+
 ## Demo
 
 Crash the demo agent mid-run and after its email send, then resume
@@ -213,8 +282,10 @@ journal replicates through a Raft cluster.
   `internal/tracing`; see Tracing below).
 - Prometheus metrics from the coordinator at `/metrics`
   (implemented, `internal/metrics`; see Metrics below). Docker
-  Compose for a 3-node cluster and toxiproxy for network faults in
-  chaos tests (planned).
+  Compose for a 3-node cluster (implemented, `docker-compose.yml`;
+  see Run the 3-node cluster above, including the not-yet-run
+  limit) and toxiproxy for network faults in chaos tests
+  (planned).
 - Demo agent: a 20-step research task ending in a mock email send
   (implemented in `internal/demo`). The chaos harness in
   `bench/chaos` kills the Raft leader at a seeded random step and
@@ -264,7 +335,7 @@ until that set runs.
 | Recovery p99 under 2 seconds | p50 1680.0 ms, p99 2828.9 ms (miss) | `bench/chaos.sh`, `bench/results-chaos-200.json` |
 | 0 LLM tokens re-spent on resume | 0 | `bench/chaos.sh`, `bench/results-chaos-200.json` |
 | Step overhead under 5 ms p50 | Not measured yet | No script yet |
-| 200+ runs with SIGKILL of a real process | 0; kills are in-process Raft shutdowns | No script yet |
+| 200+ runs with SIGKILL of a real process | 0; kills are in-process Raft shutdowns | No script yet; the Compose cluster exists but the SIGKILL set has not run |
 
 Leader-kill recovery, 20 runs on a 3-node Raft journal cluster
 (`bench/raft-recovery.sh`, raw results in
